@@ -484,7 +484,8 @@ class TestFlashInferAttention(unittest.TestCase):
         finally:
             kv_cache_manager.shutdown()
 
-    # 5 tokens per request (4 drafts + 1 bonus). The FP8 cases use a cast (scale 1.0) cache.
+    # 5 tokens per request (4 drafts + 1 bonus): with 4 query heads per KV head, 20 query rows
+    # per KV head in multi-token mode. The FP8 cases use a cast (scale 1.0) cache.
     @parameterized.expand([(head_dim, fp8_kv) for head_dim in (256, 512)
                            for fp8_kv in (False, True)])
     def test_xqa_target_verify(self, head_dim: int, fp8_kv: bool):
@@ -618,8 +619,9 @@ class TestFlashInferAttention(unittest.TestCase):
                                      value).reshape(tokens_per_gen, -1))
                 return torch.cat(out).to(q.dtype)
 
-            # Sliding-window and windowless layers must both match the reference. The windowless
-            # case runs last: the overlap checks below reuse its reference and metadata.
+            # Windowless layers run one multi-token row per request; sliding-window layers one
+            # q_len-1 row per token. Both must match the reference. The windowless case runs
+            # last: the overlap checks below reuse its reference and metadata.
             for window in (48, None):
                 reference = reference_attention(window)
                 exact, metadata = run(cached, attention_window_size=window)

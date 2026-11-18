@@ -86,6 +86,93 @@ def _get_xqa_workspace(device: torch.device) -> torch.Tensor:
 
 
 @functools.cache
+def _enable_xqa_wide_head_spec_dec() -> None:
+    """Let flashinfer build XQA's multi-token (speculative) mode for head_dim > 256.
+
+    ``gen_xqa_module`` rejects ``q_seq_len > 1`` above head_dim 256. If it does, wrap it to build
+    those configs with ``M_TILESIZE=16``; other configs build unchanged.
+    """
+    import flashinfer.jit.xqa as jit_xqa
+    from flashinfer.jit import env as jit_env
+    from flashinfer.jit.core import gen_jit_spec
+    from flashinfer.jit.utils import filename_safe_dtype_map
+
+    xqa_api = sys.modules["flashinfer.xqa"]
+    original = jit_xqa.gen_xqa_module
+    try:
+        original(torch.bfloat16, torch.bfloat16, 32, 512, 4, False,
+                 torch.bfloat16, 2)
+        return
+    except ValueError:
+        pass
+
+    def gen_xqa_module(input_dtype,
+                       kv_cache_dtype,
+                       page_size,
+                       head_dim,
+                       head_group_ratio,
+                       use_sliding_window,
+                       output_dtype,
+                       q_seq_len=1,
+                       use_ragged_q=False):
+        if head_dim <= 256 or q_seq_len == 1:
+            return original(input_dtype, kv_cache_dtype, page_size, head_dim,
+                            head_group_ratio, use_sliding_window, output_dtype,
+                            q_seq_len, use_ragged_q)
+        if head_group_ratio > 16:
+            raise ValueError(f"head_dim {head_dim} > 256 requires "
+                             f"head_group_ratio <= 16, got {head_group_ratio}")
+        # Build the head_dim-256 spec for its flags, then swap in the wide head. The SM90 GMMA
+        # kernel (and its SPEC_Q_SEQ_LEN specialization) does not support head_dim > 256.
+        base = original(input_dtype, kv_cache_dtype, page_size, 256,
+                        head_group_ratio, use_sliding_window, output_dtype,
+                        q_seq_len, use_ragged_q)
+        dropped = ("-DHEAD_ELEMS=", "-DSPEC_Q_SEQ_LEN=", "-DUSE_SM90_MHA=")
+        flags = [f for f in base.extra_cuda_cflags if not f.startswith(dropped)]
+        flags += [
+            f"-DHEAD_ELEMS={head_dim}", "-DM_TILESIZE=16", "-DUSE_SM90_MHA=0"
+        ]
+        dtypes = filename_safe_dtype_map
+        name = (f"xqa_wide_head_input_{dtypes[input_dtype]}"
+                f"_kv_cache_{dtypes[kv_cache_dtype]}"
+                f"_output_{dtypes[output_dtype]}_page_size_{page_size}"
+                f"_head_dim_{head_dim}_head_group_ratio_{head_group_ratio}"
+                f"_use_sliding_window_{use_sliding_window}"
+                f"_spec_q_seq_len_{q_seq_len}"
+                f"{'_ragged_q' if use_ragged_q else ''}")
+        csrc = jit_env.FLASHINFER_CSRC_DIR
+        sources = [
+            csrc / "xqa/mha.cu", csrc / "xqa/xqa_wrapper.cu",
+            csrc / "flashinfer_xqa_binding.cu"
+        ]
+        return gen_jit_spec(name,
+                            sources,
+                            extra_cuda_cflags=flags,
+                            extra_ldflags=["-lcuda"])
+
+    jit_xqa.gen_xqa_module = gen_xqa_module
+    xqa_api.gen_xqa_module = gen_xqa_module
+
+
+# XQA's draft mask holds one 32-bit word per query row.
+_XQA_CHAIN_MASK_MAX_Q_LEN = 32
+
+
+@functools.cache
+def _xqa_chain_mask(capacity: int, q_len: int, device: int) -> torch.Tensor:
+    """Return XQA's draft-block mask for linear chains: row t attends draft rows 0..t.
+
+    Shape ``[capacity, q_len, 2]`` uint16: one 32-bit word per row, low half first.
+    """
+    assert 1 < q_len <= _XQA_CHAIN_MASK_MAX_Q_LEN
+    rows = np.array([(1 << (t + 1)) - 1 for t in range(q_len)],
+                    dtype="<u4").view("<u2").reshape(q_len, 2)
+    words = torch.from_numpy(
+        np.ascontiguousarray(np.broadcast_to(rows, (capacity, q_len, 2))))
+    return words.to(f"cuda:{device}")
+
+
+@functools.cache
 def _xqa_block_offsets(width: int, device: int) -> torch.Tensor:
     return torch.arange(width, dtype=torch.int32, device=f"cuda:{device}")
 
@@ -330,13 +417,19 @@ _PAGE_TABLE_CHECK_REPORTS = 20
 
 @dataclass(kw_only=True)
 class _XqaTargetInputs:
-    """XQA inputs for target generation rows: one q_len-1 row per token i of a request with
-    n tokens and KV length L, with length L - (n - 1 - i)."""
-    # Keyed by KV pool (None without VSWA).
+    """XQA inputs for target generation rows.
+
+    Rows 0..num_rows-1: one q_len-1 row per token i of a request with n tokens and KV length L,
+    with length L - (n - 1 - i). If all requests have the same n > 1 (``q_len``), one
+    multi-token row per request follows, with length L.
+    """
+    # Keyed by KV pool (None without VSWA). Sized for `capacity` token rows plus one
+    # multi-token row per request.
     block_tables: Dict[Optional[int], torch.Tensor]
     row_kv_lens: torch.Tensor
     capacity: int
     num_rows: int = 0
+    q_len: int = 1
     # Set once a forward reads the inputs.
     in_use: bool = False
 
@@ -1019,9 +1112,14 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 and not self._is_separate_kv_draft_view)
 
     def get_xqa_target_inputs(
-            self, pool_id: Optional[int]) -> Tuple[torch.Tensor, torch.Tensor]:
-        """Return the XQA block table of one KV pool and the per-row KV lengths, one row per
-        query token."""
+            self, pool_id: Optional[int],
+            multi_token: bool) -> Tuple[torch.Tensor, torch.Tensor, int]:
+        """Return the XQA block table of one KV pool, the per-row KV lengths and query tokens
+        per row.
+
+        With ``multi_token`` and equal query lengths, each row is a whole request for XQA's
+        multi-token mode; otherwise each row is one query token.
+        """
         xqa = self._xqa_target
         if xqa is None or not xqa.in_use:
             if torch.cuda.is_current_stream_capturing():
@@ -1036,7 +1134,11 @@ class FlashInferAttentionMetadata(AttentionMetadata):
             raise RuntimeError(
                 f"No XQA target block table for KV pool {pool_id}")
         rows = slice(0, xqa.num_rows)
-        return xqa.block_tables[pool_id][rows], xqa.row_kv_lens[rows]
+        q_len = 1
+        if multi_token and xqa.q_len > 1:
+            q_len = xqa.q_len
+            rows = slice(rows.stop, rows.stop + self.num_generations)
+        return xqa.block_tables[pool_id][rows], xqa.row_kv_lens[rows], q_len
 
     def _allocate_xqa_target_inputs(self) -> _XqaTargetInputs:
         """Return the XQA target inputs, allocating them on the first call."""
@@ -1045,9 +1147,10 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                 self.max_num_tokens,
                 self.max_num_requests *
                 (self.kv_cache_manager.max_draft_len + 1))
+            buffer_rows = capacity + self.max_num_requests
             block_tables: Dict[Optional[int], torch.Tensor] = {}
-            self._write_xqa_block_tables(block_tables, capacity)
-            row_kv_lens = torch.zeros((capacity, ),
+            self._write_xqa_block_tables(block_tables, buffer_rows)
+            row_kv_lens = torch.zeros((buffer_rows, ),
                                       dtype=torch.int32,
                                       device='cuda')
             # Publish last, so a failed allocation is retried.
@@ -1066,12 +1169,17 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         xqa = self._allocate_xqa_target_inputs()
         capacity = xqa.capacity
         xqa.num_rows = 0
+        xqa.q_len = 1
         if not self._uses_full_generation_page_table or num_generations == 0:
             return xqa
 
         gen = slice(num_contexts, num_contexts + num_generations)
         row_repeats = self.seq_lens_kv.numpy()[gen].astype(np.int64)
         num_rows = int(row_repeats.sum())
+        q_len = int(row_repeats[0])
+        if not (1 < q_len <= _XQA_CHAIN_MASK_MAX_Q_LEN and
+                (row_repeats == q_len).all()):
+            q_len = 1
         if num_rows > capacity:
             raise RuntimeError(
                 f"XQA target verify needs {num_rows} query rows, but capacity "
@@ -1079,11 +1187,16 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         gen_num_blocks = np.asarray(self.num_blocks[gen], dtype=np.int64)
 
         # Row r is query token i of request b: it sees KV length L_b - (n_b - 1 - i), an
-        # offset of i - (n_b - 1) from L_b.
+        # offset of i - (n_b - 1) from L_b. A multi-token row is a whole request: offset 0.
         row_offsets = np.arange(num_rows) - np.repeat(
             np.cumsum(row_repeats) - 1, row_repeats)
         row_request = np.repeat(np.arange(num_generations), row_repeats)
-        total_rows = num_rows
+        if q_len > 1:
+            row_offsets = np.concatenate(
+                (row_offsets, np.zeros(num_generations, dtype=np.int64)))
+            row_request = np.concatenate(
+                (row_request, np.arange(num_generations)))
+        total_rows = row_request.size
 
         # Each row's sequence index, length offset and first page, uploaded via a fresh pinned buffer.
         gen_block_starts = self.num_context_blocks + np.cumsum(
@@ -1099,9 +1212,10 @@ class FlashInferAttentionMetadata(AttentionMetadata):
                   device_rows[1],
                   out=xqa.row_kv_lens[:total_rows])
 
-        self._write_xqa_block_tables(xqa.block_tables, capacity, device_rows[2],
-                                     gen_num_blocks.tolist())
+        self._write_xqa_block_tables(xqa.block_tables, xqa.row_kv_lens.numel(),
+                                     device_rows[2], gen_num_blocks.tolist())
         xqa.num_rows = num_rows
+        xqa.q_len = q_len
         return xqa
 
     def update_shared_kv_draft_lengths(
@@ -1166,8 +1280,13 @@ class FlashInferAttentionMetadata(AttentionMetadata):
         self._positions[token_slice].add_(token_offsets, alpha=direction)
         xqa = self._xqa_target
         if num_chunked_contexts == 0 and xqa is not None and xqa.num_rows > 0:
-            # XQA target rows are the generation tokens in order.
+            # XQA target rows are the generation tokens in order, then (in multi-token mode)
+            # the generation requests.
             xqa.row_kv_lens[:num_runtime_tokens].add_(token_offsets,
+                                                      alpha=direction)
+            if xqa.q_len > 1:
+                xqa.row_kv_lens[num_runtime_tokens:num_runtime_tokens +
+                                num_generations].add_(runtime_offsets,
                                                       alpha=direction)
         view = self.mixed_precision_staging
         if view is not None and view.manager is self.kv_cache_manager:
@@ -3183,22 +3302,29 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
     ) -> None:
         """Run the target's generation rows with XQA.
 
-        XQA reads per-row KV lengths on the device and needs no plan(). Each query token is a
-        q_len-1 row.
+        XQA reads per-row KV lengths on the device and needs no plan(). Requests with equal query
+        lengths can run in multi-token mode; otherwise each query token is a q_len-1 row.
         """
-        block_tables, row_kv_lens = metadata.get_xqa_target_inputs(
-            self._kv_pool_id(metadata))
+        # Multi-token mode reads KV once per request: use it on windowless layers. Sliding-window
+        # layers run faster as q_len-1 rows.
+        windowless = attention_window_size is None or attention_window_size < 0
+        block_tables, row_kv_lens, q_len = metadata.get_xqa_target_inputs(
+            self._kv_pool_id(metadata), multi_token=windowless)
+        num_rows = block_tables.size(0)
         start = metadata.num_ctx_tokens
-        end = start + block_tables.size(0)
+        end = start + num_rows * q_len
         out = output[start:end].view(-1, self.num_heads, self.head_dim)
-        self._run_xqa(q[start:end],
-                      kv_cache,
-                      metadata,
-                      block_tables,
-                      row_kv_lens,
-                      out,
-                      attention_window_size,
-                      out_scale=out_scale)
+        mask = None
+        if q_len > 1:
+            if self.head_dim > 256:
+                _enable_xqa_wide_head_spec_dec()
+            mask = _xqa_chain_mask(metadata.max_num_requests, q_len,
+                                   q.device.index)[:num_rows]
+            # Multi-token mode takes the output as [requests, q_len, heads, head_dim].
+            out = out.view(num_rows, q_len, self.num_heads, self.head_dim)
+        self._run_xqa(q[start:end], kv_cache, metadata, block_tables,
+                      row_kv_lens, out, attention_window_size, q_len, mask,
+                      out_scale)
 
     def _xqa_shared_kv_draft_decode(
         self,
@@ -3283,6 +3409,8 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                  seq_lens: torch.Tensor,
                  out: torch.Tensor,
                  attention_window_size: Optional[int],
+                 q_len: int = 1,
+                 mask: Optional[torch.Tensor] = None,
                  out_scale: float = 1.0) -> None:
         """Run XQA over paged KV with device-resident block tables and per-row KV lengths.
 
@@ -3302,6 +3430,8 @@ class FlashInferAttention(AttentionBackend[FlashInferAttentionMetadata]):
                          if attention_window_size is not None else -1),
             out=out,
             kv_layout=metadata.kv_layout,
+            q_len_per_req=q_len,
+            mask=mask,
         )
 
     def forward(self,
