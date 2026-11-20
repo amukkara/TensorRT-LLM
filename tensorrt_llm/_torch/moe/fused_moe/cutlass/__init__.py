@@ -27,6 +27,7 @@ from .fp8 import TrtllmCutlassFp8Impl
 from .fp8_block_scales_hopper import DeepgemmCudaHopperFp8BlockScalesImpl
 from .fp8_block_scales_hopper_triton import TrtllmTritonFp8ActGroupedGemmFp8BlockScalesImpl
 from .fp8_block_scales_triton import TrtllmTritonFp8BlockScalesImpl
+from .fp8_per_channel_triton import TrtllmTritonFp8PerChannelPerTokenImpl
 from .lora import CutlassMoELoraMixin, raise_moe_lora_multichunk_unsupported
 from .mxfp8 import TrtllmCutlassMxfp8Impl
 from .nvfp4 import TrtllmCutlassNvfp4Impl
@@ -48,6 +49,7 @@ CUTLASS_LEAVES: tuple[type[CutlassFusedMoEBase], ...] = (
     TrtllmTritonFp8ActGroupedGemmFp8BlockScalesImpl,
     DeepgemmCudaHopperFp8BlockScalesImpl,
     TrtllmTritonFp8BlockScalesImpl,
+    TrtllmTritonFp8PerChannelPerTokenImpl,
     TrtllmCutlassNvfp4Impl,
     TrtllmCutlassW4a16Nvfp4Impl,
     TrtllmCutlassMxfp8Impl,
@@ -145,6 +147,7 @@ __all__ = [
     "TrtllmCutlassW8a16Impl",
     "TrtllmTritonFp8ActGroupedGemmFp8BlockScalesImpl",
     "TrtllmTritonFp8BlockScalesImpl",
+    "TrtllmTritonFp8PerChannelPerTokenImpl",
     "cutlass_leaf",
     "cutlass_leaves_in_resolution_order",
     "find_cutlass_leaf",

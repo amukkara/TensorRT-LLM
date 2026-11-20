@@ -77,6 +77,13 @@ class FusedMoEQuantScalesFP8(NamedTuple):
     fc1_input_dequant: torch.Tensor
 
 
+class FusedMoEQuantScalesFP8PerChannel(NamedTuple):
+    #: (E, 2I) FP32 per-output-channel scales of ``w3_w1_weight``.
+    fc31_weight_scale: torch.Tensor
+    #: (E, H) FP32 per-output-channel scales of ``w2_weight``.
+    fc2_weight_scale: torch.Tensor
+
+
 class FusedMoEQuantScalesDeepSeekFP8BlockScales(NamedTuple):
     fc_weight_scales: torch.Tensor
     proj_weight_scales: torch.Tensor
@@ -1413,6 +1420,90 @@ class FP8QDQFusedMoEMethod(FusedMoEMethodBase):
                     module, "w2_weight",
                     nn.Parameter(padded_w2_weight, requires_grad=False),
                     module.rebuild_tensor_metadata)
+
+
+class FP8PerChannelFusedMoEMethod(FusedMoEMethodBase):
+    """FP8 expert weights with one FP32 scale per output channel.
+
+    The activations are quantized per token at run time, so the checkpoint
+    carries no input scales (``FP8_PER_CHANNEL_PER_TOKEN``, e.g. an
+    llm-compressor ``FP8_DYNAMIC`` recipe). Weights keep the checkpoint's FP8
+    values and layout: ``w3_w1_weight`` (E, 2I, H) holds the w3 rows then the
+    w1 rows, ``w2_weight`` (E, H, I).
+    """
+
+    eplb_support_status = EplbSupportStatus.NOT_SUPPORTED
+
+    def create_weights(self, module: torch.nn.Module):
+        weight_dtype = torch.float8_e4m3fn
+        w3_w1_weight_shape = (module.expert_size_per_partition,
+                              module.expand_intermediate_size_per_partition,
+                              module.hidden_size)
+        w2_weight_shape = (
+            module.expert_size_per_partition,
+            module.hidden_size,
+            module.intermediate_size_per_partition,
+        )
+        super().create_weights(module, weight_dtype, w3_w1_weight_shape,
+                               w2_weight_shape)
+
+        fc31_weight_scale = nn.Parameter(torch.empty(
+            module.expert_size_per_partition,
+            module.expand_intermediate_size_per_partition,
+            dtype=torch.float32),
+                                         requires_grad=False)
+        module.register_parameter("fc31_weight_scale", fc31_weight_scale)
+        fc2_weight_scale = nn.Parameter(torch.empty(
+            module.expert_size_per_partition,
+            module.hidden_size,
+            dtype=torch.float32),
+                                        requires_grad=False)
+        module.register_parameter("fc2_weight_scale", fc2_weight_scale)
+
+        self._online_eplb_not_supported(module)
+        self.setup_quant_scales(module)
+
+    def setup_quant_scales(self, module: torch.nn.Module):
+        module.quant_scales = FusedMoEQuantScalesFP8PerChannel(
+            fc31_weight_scale=module.fc31_weight_scale,
+            fc2_weight_scale=module.fc2_weight_scale,
+        )
+
+    @staticmethod
+    def _column_shard(scale: torch.Tensor, module: torch.nn.Module,
+                      num_rows: int) -> torch.Tensor:
+        """This rank's slice of a per-output-channel scale of a column-parallel weight."""
+        flat = scale.reshape(-1)
+        assert flat.numel() == num_rows * module.tp_size, (
+            f"per-channel scale has {flat.numel()} entries, expected "
+            f"{num_rows * module.tp_size}")
+        return flat[module.tp_rank * num_rows:(module.tp_rank + 1) * num_rows]
+
+    def load_quant_scales(self, module: torch.nn.Module, weights: Dict):
+        if module.weight_loading_mode != MoEWeightLoadingMode.VANILLA:
+            raise NotImplementedError(
+                "FP8 per-channel MoE weights load from per-expert tensors "
+                f"only, got weight loading mode {module.weight_loading_mode}")
+        inter = module.intermediate_size_per_partition
+        dst_w3_w1 = module.fc31_weight_scale.data
+        dst_w2 = module.fc2_weight_scale.data
+        for local_slot_id, expert_id in enumerate(
+                module.initial_local_expert_ids):
+            w1_scale = weights.get(f"{expert_id}.w1.weight_scale")
+            w3_scale = weights.get(f"{expert_id}.w3.weight_scale")
+            w2_scale = weights.get(f"{expert_id}.w2.weight_scale")
+            if w1_scale is not None:
+                w1_shard = self._column_shard(w1_scale, module, inter)
+                if module.is_gated_activation:
+                    dst_w3_w1[local_slot_id, inter:].copy_(w1_shard)
+                else:
+                    dst_w3_w1[local_slot_id].copy_(w1_shard)
+            if w3_scale is not None and w3_scale.numel() > 0:
+                dst_w3_w1[local_slot_id, :inter].copy_(
+                    self._column_shard(w3_scale, module, inter))
+            if w2_scale is not None:
+                # w2 is row-parallel: its output channels are not split.
+                dst_w2[local_slot_id].copy_(w2_scale.reshape(-1))
 
 
 class DeepSeekFP8BlockScalesFusedMoEMethod(FusedMoEMethodBase):

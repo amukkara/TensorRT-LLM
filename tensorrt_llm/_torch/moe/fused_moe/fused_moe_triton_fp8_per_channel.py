@@ -1,0 +1,473 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Triton MoE forward for FP8 weights with per-output-channel scales and
+FP8 activations with dynamic per-token scales (``FP8_PER_CHANNEL_PER_TOKEN``).
+
+The GEMM is the per-channel branch of the sglang / vLLM ``fused_moe_kernel``:
+the FP8 dot products accumulate unscaled in FP32 and the per-token activation
+scale and the per-channel weight scale are applied once, after the K loop.
+``swap_ab`` (computing ``B^T A^T``) lets small row tiles use the full Hopper
+MMA M dimension.
+
+The routing alignment and the top-k reduction are shared with
+:mod:`.fused_moe_triton_fp8_block_scale`.
+"""
+
+from typing import NamedTuple
+
+import torch
+import triton
+import triton.language as tl
+
+from .fused_moe_triton_fp8_block_scale import (
+    _FP8_E4M3_MAX,
+    _SMALL_ALIGN_MAX_PAIRS,
+    _moe_align_small,
+    _moe_topk_sum_kernel,
+    _silu_ieee,
+    moe_align_block_size,
+)
+
+
+class Fp8PerChannelMoeTile(NamedTuple):
+    """One GEMM launch configuration."""
+
+    block_m: int
+    block_n: int
+    block_k: int
+    group_m: int
+    num_warps: int
+    num_stages: int
+    swap_ab: bool
+
+
+class Fp8PerChannelMoeTiles(NamedTuple):
+    """The FC1 and FC2 launch configurations of one batch; both share ``block_m``."""
+
+    fc1: Fp8PerChannelMoeTile
+    fc2: Fp8PerChannelMoeTile
+
+
+def _same_tile(tile: Fp8PerChannelMoeTile) -> Fp8PerChannelMoeTiles:
+    return Fp8PerChannelMoeTiles(tile, tile)
+
+
+# FC1 / FC2 tiles by the number of (token, expert) pairs, tuned on H100 NVL for
+# the FC1 (N = 2 * intermediate = 1024, K = hidden = 2048) and FC2 (N = 2048,
+# K = 512) GEMMs of a 256-expert top-8 MoE. Keys are the largest pair count a
+# tile pair serves.
+_T = Fp8PerChannelMoeTile
+_DEFAULT_TILES: tuple[tuple[int, Fp8PerChannelMoeTiles], ...] = (
+    (128, Fp8PerChannelMoeTiles(_T(16, 64, 128, 1, 4, 3, True), _T(16, 64, 64, 1, 4, 4, True))),
+    (256, Fp8PerChannelMoeTiles(_T(16, 64, 128, 8, 4, 3, True), _T(16, 128, 128, 8, 8, 3, True))),
+    (512, Fp8PerChannelMoeTiles(_T(16, 128, 256, 8, 8, 3, True), _T(16, 128, 64, 1, 4, 5, True))),
+    (1024, Fp8PerChannelMoeTiles(_T(16, 128, 128, 8, 8, 3, True), _T(16, 64, 128, 8, 4, 3, True))),
+    (2048, Fp8PerChannelMoeTiles(_T(16, 64, 256, 8, 4, 3, True), _T(16, 64, 128, 8, 4, 3, True))),
+    (8192, Fp8PerChannelMoeTiles(_T(32, 64, 256, 8, 4, 3, True), _T(32, 64, 128, 8, 4, 3, True))),
+    (1 << 62, _same_tile(_T(128, 128, 128, 8, 8, 4, False))),
+)
+del _T
+
+
+def select_tile(num_pairs: int) -> Fp8PerChannelMoeTiles:
+    """The FC1 / FC2 tiles for a batch of ``num_pairs`` (token, expert) pairs."""
+    for max_pairs, tiles in _DEFAULT_TILES:
+        if num_pairs <= max_pairs:
+            return tiles
+    return _DEFAULT_TILES[-1][1]
+
+
+@triton.jit
+def _per_token_quant_fp8_kernel(
+    x_ptr,
+    q_ptr,
+    s_ptr,
+    K,
+    stride_xm,
+    stride_qm,
+    BLOCK_K: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+):
+    """Quantize one row to FP8 with one scale: ``q = x * FP8_MAX / amax``."""
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_K)
+    mask = offs < K
+    x = tl.load(x_ptr + row * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
+    quant_scale = tl.math.div_rn(FP8_MAX, tl.maximum(tl.max(tl.abs(x)), 1e-10))
+    tl.store(q_ptr + row * stride_qm + offs, (x * quant_scale).to(tl.float8e4nv), mask=mask)
+    tl.store(s_ptr + row, tl.math.div_rn(1.0, quant_scale))
+
+
+@triton.jit
+def _swiglu_per_token_quant_fp8_kernel(
+    ic1_ptr,
+    q_ptr,
+    s_ptr,
+    INTER,
+    stride_im,
+    stride_qm,
+    limit,
+    HAS_LIMIT: tl.constexpr,
+    CLAMP_AFTER_SILU: tl.constexpr,
+    BLOCK_I: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+):
+    """SwiGLU over one (up | gate) FC1 row, then FP8 quantization with one scale per row.
+
+    Same SiLU, clamp and BF16 rounding as the block-scale path's
+    ``_swiglu_quant_fp8_kernel``; only the quantization group is the whole row.
+    """
+    row = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_I)
+    mask = offs < INTER
+    up = tl.load(ic1_ptr + row * stride_im + offs, mask=mask, other=0.0).to(tl.float32)
+    gate = tl.load(ic1_ptr + row * stride_im + INTER + offs, mask=mask, other=0.0).to(tl.float32)
+    if HAS_LIMIT:
+        up = tl.minimum(tl.maximum(up, -limit), limit)
+        if CLAMP_AFTER_SILU:
+            act = tl.minimum(_silu_ieee(gate), limit)
+        else:
+            act = _silu_ieee(tl.minimum(gate, limit))
+    else:
+        act = _silu_ieee(gate)
+    y = (act * up).to(tl.bfloat16).to(tl.float32)
+    y = tl.where(mask, y, 0.0)
+    quant_scale = tl.math.div_rn(FP8_MAX, tl.maximum(tl.max(tl.abs(y)), 1e-10))
+    tl.store(q_ptr + row * stride_qm + offs, (y * quant_scale).to(tl.float8e4nv), mask=mask)
+    tl.store(s_ptr + row, tl.math.div_rn(1.0, quant_scale))
+
+
+# ``num_valid_tokens`` changes with the batch and only bounds a mask; left
+# specialized, every new value that is 1 or not a multiple of 16 would compile
+# another kernel in the middle of serving.
+@triton.jit(do_not_specialize=["num_valid_tokens"])
+def _fused_moe_fp8_per_channel_kernel(
+    a_ptr,
+    a_scale_ptr,
+    b_ptr,
+    b_scale_ptr,
+    c_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    N,
+    K,
+    EM,
+    num_valid_tokens,
+    stride_am,
+    stride_ak,
+    stride_be,
+    stride_bn,
+    stride_bk,
+    stride_bse,
+    stride_bsn,
+    stride_cm,
+    stride_cn,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    top_k: tl.constexpr,
+    EVEN_K: tl.constexpr,
+    SWAP_AB: tl.constexpr,
+):
+    """C[r, n] = (sum_k A_fp8[r // top_k, k] * B_fp8[e(r), n, k]) * a_scale[r // top_k] * b_scale[e(r), n].
+
+    One program per (block of BLOCK_SIZE_M sorted (token, expert) slots,
+    BLOCK_SIZE_N output columns). C row ``r`` holds slot ``r``.
+    """
+    pid = tl.program_id(axis=0)
+    num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+
+    if pid_m * BLOCK_SIZE_M >= tl.load(num_tokens_post_padded_ptr):
+        return
+
+    offs_token_id = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
+    offs_token = tl.load(sorted_token_ids_ptr + offs_token_id).to(tl.int64)
+    token_mask = offs_token < num_valid_tokens
+    off_expert = tl.load(expert_ids_ptr + pid_m).to(tl.int64)
+
+    offs_bn = (pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N).to(tl.int64)) % N
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    a_row = offs_token // top_k
+    a_ptrs = a_ptr + a_row[:, None] * stride_am + offs_k[None, :] * stride_ak
+    b_ptrs = (
+        b_ptr + off_expert * stride_be + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
+    )
+
+    if SWAP_AB:
+        accumulator = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.float32)
+    else:
+        accumulator = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
+    for k_start in range(0, K, BLOCK_SIZE_K):
+        if EVEN_K:
+            a = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
+            b = tl.load(b_ptrs)
+        else:
+            k_mask = offs_k < K - k_start
+            a = tl.load(a_ptrs, mask=token_mask[:, None] & k_mask[None, :], other=0.0)
+            b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)
+        if SWAP_AB:
+            accumulator = tl.dot(tl.trans(b, (1, 0)), tl.trans(a, (1, 0)), acc=accumulator)
+        else:
+            accumulator = tl.dot(a, b, acc=accumulator)
+        a_ptrs += BLOCK_SIZE_K * stride_ak
+        b_ptrs += BLOCK_SIZE_K * stride_bk
+    if SWAP_AB:
+        accumulator = tl.trans(accumulator, (1, 0))
+
+    a_scale = tl.load(a_scale_ptr + a_row, mask=token_mask, other=0.0)
+    b_scale = tl.load(b_scale_ptr + off_expert * stride_bse + offs_bn * stride_bsn)
+    accumulator *= a_scale[:, None] * b_scale[None, :]
+
+    offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
+    c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
+    tl.store(c_ptrs, accumulator.to(c_ptr.dtype.element_ty), mask=c_mask)
+
+
+def per_token_quant_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """(M, K) BF16 -> (M, K) FP8 and (M,) FP32 per-row dequantization scales."""
+    M, K = x.shape
+    q = torch.empty((M, K), dtype=torch.float8_e4m3fn, device=x.device)
+    scales = torch.empty((M,), dtype=torch.float32, device=x.device)
+    if M > 0:
+        block_k = triton.next_power_of_2(K)
+        _per_token_quant_fp8_kernel[(M,)](
+            x,
+            q,
+            scales,
+            K,
+            x.stride(0),
+            q.stride(0),
+            BLOCK_K=block_k,
+            FP8_MAX=_FP8_E4M3_MAX,
+            num_warps=8 if block_k >= 4096 else 4,
+        )
+    return q, scales
+
+
+def _invoke_gemm(
+    a: torch.Tensor,
+    a_scale: torch.Tensor,
+    b: torch.Tensor,
+    b_scale: torch.Tensor,
+    c: torch.Tensor,
+    sorted_token_ids: torch.Tensor,
+    expert_ids: torch.Tensor,
+    num_tokens_post_padded: torch.Tensor,
+    num_valid_tokens: int,
+    top_k: int,
+    tile: Fp8PerChannelMoeTile,
+) -> None:
+    """b: (E, N, K) FP8, b_scale: (E, N) FP32, c: (num_valid_tokens, N)."""
+    N, K = b.shape[1], b.shape[2]
+    em = sorted_token_ids.shape[0]
+    grid = (triton.cdiv(em, tile.block_m) * triton.cdiv(N, tile.block_n),)
+    _fused_moe_fp8_per_channel_kernel[grid](
+        a,
+        a_scale,
+        b,
+        b_scale,
+        c,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        N,
+        K,
+        em,
+        num_valid_tokens,
+        a.stride(0),
+        a.stride(1),
+        b.stride(0),
+        b.stride(1),
+        b.stride(2),
+        b_scale.stride(0),
+        b_scale.stride(1),
+        c.stride(0),
+        c.stride(1),
+        BLOCK_SIZE_M=tile.block_m,
+        BLOCK_SIZE_N=tile.block_n,
+        BLOCK_SIZE_K=tile.block_k,
+        GROUP_SIZE_M=tile.group_m,
+        top_k=top_k,
+        EVEN_K=K % tile.block_k == 0,
+        SWAP_AB=tile.swap_ab,
+        num_warps=tile.num_warps,
+        num_stages=tile.num_stages,
+    )
+
+
+def _align(
+    token_selected_experts: torch.Tensor, block_m: int, num_experts: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Sort (token, expert) pairs by expert into ``block_m``-row expert blocks.
+
+    The returned ``sorted_token_ids`` has a length fixed by the batch shape,
+    so the GEMM grid is the same on every call with that shape (CUDA-graph
+    safe); blocks past ``num_tokens_post_padded`` exit at once.
+    """
+    num_pairs = token_selected_experts.numel()
+    if num_pairs <= _SMALL_ALIGN_MAX_PAIRS:
+        num_m_blocks = min(num_pairs, num_pairs // block_m + num_experts)
+        return _moe_align_small(token_selected_experts, block_m, num_experts, num_m_blocks)
+    return moe_align_block_size(token_selected_experts, block_m, num_experts)
+
+
+def run_triton_fp8_per_channel_moe(
+    x: torch.Tensor,
+    token_selected_experts: torch.Tensor,
+    token_final_scales: torch.Tensor,
+    w3_w1: torch.Tensor,
+    w3_w1_scales: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scales: torch.Tensor,
+    swiglu_limit: float | None = None,
+    swiglu_clamp_after_silu: bool = False,
+    output_dtype: torch.dtype | None = None,
+) -> torch.Tensor:
+    """SwiGLU MoE forward, FP8 weights with per-channel scales, FP8 per-token activations.
+
+    Args:
+        x: (T, H) BF16 input activations.
+        token_selected_experts: (T, K) expert IDs local to ``w3_w1``.
+        token_final_scales: (T, K) F32 routing weights.
+        w3_w1: (E, 2I, H) FP8 (up | gate) projection weights.
+        w3_w1_scales: (E, 2I) F32 per-output-channel scales.
+        w2: (E, H, I) FP8 down-projection weights.
+        w2_scales: (E, H) F32 per-output-channel scales.
+        swiglu_limit: Optional SwiGLU clamp.
+        swiglu_clamp_after_silu: Clamp the SiLU output instead of the gate.
+        output_dtype: Optional output dtype (default BF16).
+
+    Returns:
+        (T, H) output tensor.
+    """
+    num_tokens, hidden = x.shape
+    num_experts, gate_up_size, _ = w3_w1.shape
+    intermediate = gate_up_size // 2
+    top_k = token_selected_experts.shape[1]
+    num_pairs = num_tokens * top_k
+    device = x.device
+    tiles = select_tile(num_pairs)
+    assert tiles.fc1.block_m == tiles.fc2.block_m
+
+    sorted_token_ids, expert_ids, num_tokens_post_padded = _align(
+        token_selected_experts, tiles.fc1.block_m, num_experts
+    )
+
+    x_q, x_scales = per_token_quant_fp8(x.contiguous())
+    ic1 = torch.empty((num_pairs, gate_up_size), dtype=torch.bfloat16, device=device)
+    _invoke_gemm(
+        x_q,
+        x_scales,
+        w3_w1,
+        w3_w1_scales,
+        ic1,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        num_pairs,
+        top_k,
+        tiles.fc1,
+    )
+
+    act_q = torch.empty((num_pairs, intermediate), dtype=torch.float8_e4m3fn, device=device)
+    act_scales = torch.empty((num_pairs,), dtype=torch.float32, device=device)
+    if num_pairs > 0:
+        block_i = triton.next_power_of_2(intermediate)
+        _swiglu_per_token_quant_fp8_kernel[(num_pairs,)](
+            ic1,
+            act_q,
+            act_scales,
+            intermediate,
+            ic1.stride(0),
+            act_q.stride(0),
+            float(swiglu_limit) if swiglu_limit is not None else 0.0,
+            HAS_LIMIT=swiglu_limit is not None,
+            CLAMP_AFTER_SILU=swiglu_clamp_after_silu,
+            BLOCK_I=block_i,
+            FP8_MAX=_FP8_E4M3_MAX,
+            num_warps=4,
+        )
+
+    ic2 = torch.empty((num_pairs, hidden), dtype=torch.bfloat16, device=device)
+    _invoke_gemm(
+        act_q,
+        act_scales,
+        w2,
+        w2_scales,
+        ic2,
+        sorted_token_ids,
+        expert_ids,
+        num_tokens_post_padded,
+        num_pairs,
+        1,
+        tiles.fc2,
+    )
+    output = torch.empty((num_tokens, hidden), dtype=output_dtype or torch.bfloat16, device=device)
+    if num_tokens > 0:
+        block_h = 1024
+        _moe_topk_sum_kernel[(num_tokens, triton.cdiv(hidden, block_h))](
+            ic2, token_final_scales.contiguous(), output, hidden, TOP_K=top_k, BLOCK_H=block_h
+        )
+    return output
+
+
+def reference_fp8_per_channel_moe(
+    x: torch.Tensor,
+    token_selected_experts: torch.Tensor,
+    token_final_scales: torch.Tensor,
+    w3_w1: torch.Tensor,
+    w3_w1_scales: torch.Tensor,
+    w2: torch.Tensor,
+    w2_scales: torch.Tensor,
+    quantize_activations: bool = True,
+) -> torch.Tensor:
+    """PyTorch reference for tests.
+
+    With ``quantize_activations`` it takes the kernel's quantization steps;
+    without, the activations stay in FP32 (the weights stay FP8).
+    """
+    intermediate = w3_w1.shape[1] // 2
+    if quantize_activations:
+        x_q, x_s = per_token_quant_fp8(x.contiguous())
+        xd = x_q.float() * x_s[:, None]
+    else:
+        xd = x.float()
+    out = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
+    for t in range(x.shape[0]):
+        for k in range(token_selected_experts.shape[1]):
+            e = int(token_selected_experts[t, k])
+            w31 = w3_w1[e].float() * w3_w1_scales[e].float()[:, None]
+            h = (xd[t] @ w31.T).to(torch.bfloat16).float()
+            up, gate = h[:intermediate], h[intermediate:]
+            y = (torch.nn.functional.silu(gate) * up).to(torch.bfloat16).float()
+            if quantize_activations:
+                amax = y.abs().max().clamp_min(1e-10)
+                y = (y * (_FP8_E4M3_MAX / amax)).to(torch.float8_e4m3fn).float() * (
+                    amax / _FP8_E4M3_MAX
+                )
+            w2d = w2[e].float() * w2_scales[e].float()[:, None]
+            o = (y @ w2d.T).to(torch.bfloat16).float()
+            out[t] += token_final_scales[t, k].float() * o
+    return out.to(x.dtype)
