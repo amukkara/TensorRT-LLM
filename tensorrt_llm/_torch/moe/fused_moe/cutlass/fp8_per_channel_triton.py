@@ -14,7 +14,11 @@
 # limitations under the License.
 """``trtllm.triton.grouped_gemm.fp8_per_channel_per_token``."""
 
+import os
+
 import torch
+
+from tensorrt_llm._utils import get_sm_version
 
 from ....utils import ActivationType
 from ..activation import ActivationParamShape, MoEActivationSupport
@@ -29,6 +33,7 @@ from ..impl_contract import (
 )
 from ..impl_identity import register_moe_impl
 from ..quantization import FP8PerChannelFusedMoEMethod
+from ..vllm_cutlass_fp8_pc import run_vllm_cutlass_fp8_per_channel_moe
 from .base import CutlassFusedMoEBase
 from .eligibility import BF16_ONLY, SmSupport, check_cutlass_leaf
 from .identity import TECHNIQUE_TRITON, cutlass_descriptor
@@ -39,9 +44,14 @@ class TrtllmTritonFp8PerChannelPerTokenImpl(CutlassFusedMoEBase):
     """``trtllm.triton.grouped_gemm.fp8_per_channel_per_token``.
 
     FP8 weights with per-output-channel scales and FP8 activations quantized
-    per token at run time. The whole MoE runs in
-    ``run_triton_fp8_per_channel_moe`` and never enters C++.
+    per token at run time. Batches of at most ``cutlass_min_tokens - 1`` tokens
+    run in ``run_triton_fp8_per_channel_moe``; larger batches on SM90 run on
+    the CUTLASS 3.x grouped GEMM in ``run_vllm_cutlass_fp8_per_channel_moe``,
+    which is faster once most experts see a full M tile.
     """
+
+    #: Smallest token count routed to the SM90 CUTLASS grouped GEMM; 0 disables it.
+    cutlass_min_tokens = int(os.environ.get("TRTLLM_FP8_PC_MOE_CUTLASS_MIN_TOKENS", "1024"))
 
     descriptor = cutlass_descriptor(
         "fp8_per_channel_per_token",
@@ -88,7 +98,15 @@ class TrtllmTritonFp8PerChannelPerTokenImpl(CutlassFusedMoEBase):
             local_ids, offsets = self._local_slot_ids(ctx.token_selected_experts)
             local_scales = token_final_scales * (local_ids == offsets).to(token_final_scales.dtype)
 
-        return run_triton_fp8_per_channel_moe(
+        use_cutlass = (
+            self.cutlass_min_tokens > 0
+            and ctx.x.shape[0] >= self.cutlass_min_tokens
+            and get_sm_version() == 90
+        )
+        run = (
+            run_vllm_cutlass_fp8_per_channel_moe if use_cutlass else run_triton_fp8_per_channel_moe
+        )
+        return run(
             ctx.x,
             local_ids,
             local_scales,
