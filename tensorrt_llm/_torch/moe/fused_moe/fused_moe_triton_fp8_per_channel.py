@@ -149,6 +149,70 @@ def _swiglu_per_token_quant_fp8_kernel(
     tl.store(s_ptr + row, tl.math.div_rn(1.0, quant_scale))
 
 
+@triton.jit
+def _align_quant_kernel(
+    flat_ids_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_post_pad_ptr,
+    expert_cursor_ptr,
+    x_ptr,
+    q_ptr,
+    s_ptr,
+    num_pairs,
+    num_slots,
+    K,
+    stride_xm,
+    stride_qm,
+    NUM_PAIRS_POW2: tl.constexpr,
+    NUM_EXPERTS_POW2: tl.constexpr,
+    BLOCK_SIZE: tl.constexpr,
+    FILL_BLOCK: tl.constexpr,
+    BLOCK_K: tl.constexpr,
+    FP8_MAX: tl.constexpr,
+):
+    """Program 0 sorts the (token, expert) pairs into ``BLOCK_SIZE``-row expert blocks
+    (``moe_align_block_size``); program ``1 + t`` quantizes token row ``t`` to FP8 with one scale
+    (``_per_token_quant_fp8_kernel``). One launch instead of the six of the multi-kernel align
+    and the quantization's own.
+
+    A pair's slot is its expert's padded offset plus a per-expert atomic cursor, so pairs of one
+    expert may land in any order within its blocks: every GEMM row is computed on its own and
+    written to its pair's row, so the order does not change any output.
+    """
+    pid = tl.program_id(0)
+    if pid > 0:
+        row = (pid - 1).to(tl.int64)
+        offs = tl.arange(0, BLOCK_K)
+        mask = offs < K
+        x = tl.load(x_ptr + row * stride_xm + offs, mask=mask, other=0.0).to(tl.float32)
+        quant_scale = tl.math.div_rn(FP8_MAX, tl.maximum(tl.max(tl.abs(x)), 1e-10))
+        tl.store(q_ptr + row * stride_qm + offs, (x * quant_scale).to(tl.float8e4nv), mask=mask)
+        tl.store(s_ptr + row, tl.math.div_rn(1.0, quant_scale))
+    else:
+        i = tl.arange(0, NUM_PAIRS_POW2)
+        valid = i < num_pairs
+        # Padding pairs go to the last bin, which no real expert uses.
+        ids = tl.load(flat_ids_ptr + i, mask=valid, other=NUM_EXPERTS_POW2 - 1).to(tl.int32)
+        e = tl.arange(0, NUM_EXPERTS_POW2)
+        counts = tl.histogram(ids, NUM_EXPERTS_POW2)
+        padded = ((counts + BLOCK_SIZE - 1) // BLOCK_SIZE) * BLOCK_SIZE
+        padded = tl.where(e == NUM_EXPERTS_POW2 - 1, 0, padded)
+        tl.store(expert_cursor_ptr + e, tl.cumsum(padded, axis=0) - padded)
+        for start in range(0, num_slots, FILL_BLOCK):
+            fill = start + tl.arange(0, FILL_BLOCK)
+            tl.store(
+                sorted_token_ids_ptr + fill,
+                tl.full([FILL_BLOCK], 0, tl.int32) + num_pairs,
+                mask=fill < num_slots,
+            )
+        tl.debug_barrier()
+        slot = tl.atomic_add(expert_cursor_ptr + ids, 1, mask=valid, sem="relaxed", scope="cta")
+        tl.store(sorted_token_ids_ptr + slot, i, mask=valid)
+        tl.store(expert_ids_ptr + slot // BLOCK_SIZE, ids, mask=valid)
+        tl.store(num_post_pad_ptr, tl.sum(padded))
+
+
 # ``num_valid_tokens`` changes with the batch and only bounds a mask; left
 # specialized, every new value that is 1 or not a multiple of 16 would compile
 # another kernel in the middle of serving.
@@ -333,6 +397,55 @@ def _align(
     return moe_align_block_size(token_selected_experts, block_m, num_experts)
 
 
+# Largest (token, expert) pair count aligned by the one-launch align + quantization kernel.
+_ALIGN_QUANT_MAX_PAIRS = 4096
+
+
+def _align_and_quant(
+    token_selected_experts: torch.Tensor, x: torch.Tensor, block_m: int, num_experts: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``_align`` and ``per_token_quant_fp8`` of ``x``; one launch up to
+    ``_ALIGN_QUANT_MAX_PAIRS`` pairs."""
+    flat_ids = token_selected_experts.reshape(-1)
+    num_pairs = flat_ids.shape[0]
+    if num_pairs <= _SMALL_ALIGN_MAX_PAIRS or num_pairs > _ALIGN_QUANT_MAX_PAIRS:
+        return (*_align(token_selected_experts, block_m, num_experts), *per_token_quant_fp8(x))
+    device = x.device
+    num_tokens, hidden = x.shape
+    num_m_blocks = min(num_pairs, num_pairs // block_m + num_experts)
+    num_slots = num_m_blocks * block_m
+    sorted_token_ids = torch.empty((num_slots,), dtype=torch.int32, device=device)
+    expert_ids = torch.empty((num_m_blocks,), dtype=torch.int32, device=device)
+    num_post_pad = torch.empty(1, dtype=torch.int32, device=device)
+    num_experts_pow2 = triton.next_power_of_2(num_experts + 1)
+    expert_cursor = torch.empty((num_experts_pow2,), dtype=torch.int32, device=device)
+    x_q = torch.empty((num_tokens, hidden), dtype=torch.float8_e4m3fn, device=device)
+    x_scales = torch.empty((num_tokens,), dtype=torch.float32, device=device)
+    _align_quant_kernel[(1 + num_tokens,)](
+        flat_ids,
+        sorted_token_ids,
+        expert_ids,
+        num_post_pad,
+        expert_cursor,
+        x,
+        x_q,
+        x_scales,
+        num_pairs,
+        num_slots,
+        hidden,
+        x.stride(0),
+        x_q.stride(0),
+        NUM_PAIRS_POW2=triton.next_power_of_2(num_pairs),
+        NUM_EXPERTS_POW2=num_experts_pow2,
+        BLOCK_SIZE=block_m,
+        FILL_BLOCK=1024,
+        BLOCK_K=triton.next_power_of_2(hidden),
+        FP8_MAX=_FP8_E4M3_MAX,
+        num_warps=8,
+    )
+    return sorted_token_ids, expert_ids, num_post_pad, x_q, x_scales
+
+
 def run_triton_fp8_per_channel_moe(
     x: torch.Tensor,
     token_selected_experts: torch.Tensor,
@@ -371,11 +484,9 @@ def run_triton_fp8_per_channel_moe(
     tiles = select_tile(num_pairs)
     assert tiles.fc1.block_m == tiles.fc2.block_m
 
-    sorted_token_ids, expert_ids, num_tokens_post_padded = _align(
-        token_selected_experts, tiles.fc1.block_m, num_experts
+    sorted_token_ids, expert_ids, num_tokens_post_padded, x_q, x_scales = _align_and_quant(
+        token_selected_experts, x.contiguous(), tiles.fc1.block_m, num_experts
     )
-
-    x_q, x_scales = per_token_quant_fp8(x.contiguous())
     ic1 = torch.empty((num_pairs, gate_up_size), dtype=torch.bfloat16, device=device)
     _invoke_gemm(
         x_q,
