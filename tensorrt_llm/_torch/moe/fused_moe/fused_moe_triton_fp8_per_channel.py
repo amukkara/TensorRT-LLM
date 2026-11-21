@@ -19,17 +19,20 @@ The GEMM is the per-channel branch of the sglang / vLLM ``fused_moe_kernel``:
 the FP8 dot products accumulate unscaled in FP32 and the per-token activation
 scale and the per-channel weight scale are applied once, after the K loop.
 ``swap_ab`` (computing ``B^T A^T``) lets small row tiles use the full Hopper
-MMA M dimension.
+MMA M dimension. On SM90+ the small-row tiles load the weights through a TMA
+tensor descriptor.
 
 The routing alignment and the top-k reduction are shared with
 :mod:`.fused_moe_triton_fp8_block_scale`.
 """
 
+import functools
 from typing import NamedTuple
 
 import torch
 import triton
 import triton.language as tl
+from triton.tools.tensor_descriptor import TensorDescriptor
 
 from ...flashinfer_utils import get_env_enable_pdl
 from ...modules.fla.op import gdc_wait_with_memory_clobber
@@ -53,6 +56,8 @@ class Fp8PerChannelMoeTile(NamedTuple):
     num_warps: int
     num_stages: int
     swap_ab: bool
+    # Load the weights through a TMA tensor descriptor (SM90+, swap_ab tiles).
+    tma: bool = False
 
 
 class Fp8PerChannelMoeTiles(NamedTuple):
@@ -83,12 +88,39 @@ _DEFAULT_TILES: tuple[tuple[int, Fp8PerChannelMoeTiles], ...] = (
 del _T
 
 
-def select_tile(num_pairs: int) -> Fp8PerChannelMoeTiles:
-    """The FC1 / FC2 tiles for a batch of ``num_pairs`` (token, expert) pairs."""
+# With TMA weight loads (SM90+), up to this many pairs: FC1 and FC2 read the weights 3-4% and 6-9%
+# faster than the best pointer-load tiles at 512-2048 pairs (H100 NVL, the shapes above).
+_TMA_TILES = Fp8PerChannelMoeTiles(
+    Fp8PerChannelMoeTile(16, 64, 256, 1, 4, 5, True, tma=True),
+    Fp8PerChannelMoeTile(16, 128, 128, 1, 4, 3, True, tma=True),
+)
+_TMA_TILES_MAX_PAIRS = 2048
+
+
+def select_tile(num_pairs: int, tma: bool = False) -> Fp8PerChannelMoeTiles:
+    """The FC1 / FC2 tiles for a batch of ``num_pairs`` (token, expert) pairs; ``tma``: the device
+    supports TMA weight loads."""
+    if tma and 128 < num_pairs <= _TMA_TILES_MAX_PAIRS:
+        return _TMA_TILES
     for max_pairs, tiles in _DEFAULT_TILES:
         if num_pairs <= max_pairs:
             return tiles
     return _DEFAULT_TILES[-1][1]
+
+
+@functools.cache
+def _tma_supported(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index)[0] >= 9
+
+
+@functools.lru_cache(maxsize=1024)
+def _weight_descriptor(
+    weight: torch.Tensor, data_ptr: int, block_n: int, block_k: int
+) -> TensorDescriptor:
+    """TMA descriptor of the (E, N, K) weights viewed as (E * N, K) rows, cached per weight tensor
+    (``data_ptr`` keys the cache: the descriptor encodes the address)."""
+    num_experts, n, k = weight.shape
+    return TensorDescriptor.from_tensor(weight.view(num_experts * n, k), [block_n, block_k])
 
 
 def _pdl_kwargs(device: torch.device) -> dict:
@@ -332,6 +364,75 @@ def _fused_moe_fp8_per_channel_kernel(
     tl.store(c_ptrs, accumulator.to(c_ptr.dtype.element_ty), mask=c_mask)
 
 
+@triton.jit
+def _fused_moe_fp8_per_channel_tma_kernel(
+    a_ptr,
+    a_scale_ptr,
+    b_desc,
+    b_scale_ptr,
+    c_ptr,
+    sorted_token_ids_ptr,
+    expert_ids_ptr,
+    num_tokens_post_padded_ptr,
+    N,
+    K,
+    EM,
+    num_valid_tokens,
+    stride_am,
+    stride_bse,
+    stride_cm,
+    BLOCK_SIZE_M: tl.constexpr,
+    BLOCK_SIZE_N: tl.constexpr,
+    BLOCK_SIZE_K: tl.constexpr,
+    GROUP_SIZE_M: tl.constexpr,
+    NUM_STAGES: tl.constexpr,
+    top_k: tl.constexpr,
+    PDL: tl.constexpr = False,
+):
+    """``_fused_moe_fp8_per_channel_kernel`` (swap_ab) with the weight tile loaded through the TMA
+    descriptor ``b_desc`` of the (E * N, K) weight rows. Requires N % BLOCK_SIZE_N == 0 and
+    K % BLOCK_SIZE_K == 0, so a tile never spans two experts."""
+    pid = tl.program_id(axis=0)
+    num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
+    num_pid_n = tl.cdiv(N, BLOCK_SIZE_N)
+    num_pid_in_group = GROUP_SIZE_M * num_pid_n
+    group_id = pid // num_pid_in_group
+    first_pid_m = group_id * GROUP_SIZE_M
+    group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
+    pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
+    pid_n = (pid % num_pid_in_group) // group_size_m
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+        gdc_wait_with_memory_clobber()
+
+    if pid_m * BLOCK_SIZE_M >= tl.load(num_tokens_post_padded_ptr):
+        return
+
+    offs_token_id = pid_m * BLOCK_SIZE_M + tl.arange(0, BLOCK_SIZE_M).to(tl.int64)
+    offs_token = tl.load(sorted_token_ids_ptr + offs_token_id).to(tl.int64)
+    token_mask = offs_token < num_valid_tokens
+    off_expert = tl.load(expert_ids_ptr + pid_m)
+
+    offs_k = tl.arange(0, BLOCK_SIZE_K)
+    a_row = offs_token // top_k
+    a_ptrs = a_ptr + a_row[:, None] * stride_am + offs_k[None, :]
+    b_row = off_expert * N + pid_n * BLOCK_SIZE_N
+    accumulator = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.float32)
+    for k_start in tl.range(0, K, BLOCK_SIZE_K, num_stages=NUM_STAGES):
+        a = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
+        b = b_desc.load([b_row, k_start])
+        accumulator = tl.dot(b, tl.trans(a, (1, 0)), acc=accumulator)
+        a_ptrs += BLOCK_SIZE_K
+    accumulator = tl.trans(accumulator, (1, 0))
+
+    offs_bn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
+    a_scale = tl.load(a_scale_ptr + a_row, mask=token_mask, other=0.0)
+    b_scale = tl.load(b_scale_ptr + off_expert.to(tl.int64) * stride_bse + offs_bn)
+    accumulator *= a_scale[:, None] * b_scale[None, :]
+    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + offs_bn[None, :]
+    tl.store(c_ptrs, accumulator.to(c_ptr.dtype.element_ty), mask=token_mask[:, None])
+
+
 def per_token_quant_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     """(M, K) BF16 -> (M, K) FP8 and (M,) FP32 per-row dequantization scales."""
     M, K = x.shape
@@ -371,6 +472,42 @@ def _invoke_gemm(
     N, K = b.shape[1], b.shape[2]
     em = sorted_token_ids.shape[0]
     grid = (triton.cdiv(em, tile.block_m) * triton.cdiv(N, tile.block_n),)
+    if (
+        tile.tma
+        and tile.swap_ab
+        and b.is_contiguous()
+        and N % tile.block_n == 0
+        and K % tile.block_k == 0
+        and a.stride(1) == 1
+        and b_scale.stride(1) == 1
+        and c.stride(1) == 1
+    ):
+        _fused_moe_fp8_per_channel_tma_kernel[grid](
+            a,
+            a_scale,
+            _weight_descriptor(b, b.data_ptr(), tile.block_n, tile.block_k),
+            b_scale,
+            c,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            N,
+            K,
+            em,
+            num_valid_tokens,
+            a.stride(0),
+            b_scale.stride(0),
+            c.stride(0),
+            BLOCK_SIZE_M=tile.block_m,
+            BLOCK_SIZE_N=tile.block_n,
+            BLOCK_SIZE_K=tile.block_k,
+            GROUP_SIZE_M=tile.group_m,
+            NUM_STAGES=tile.num_stages,
+            top_k=top_k,
+            num_warps=tile.num_warps,
+            **pdl,
+        )
+        return
     _fused_moe_fp8_per_channel_kernel[grid](
         a,
         a_scale,
@@ -507,7 +644,7 @@ def run_triton_fp8_per_channel_moe(
     top_k = token_selected_experts.shape[1]
     num_pairs = num_tokens * top_k
     device = x.device
-    tiles = select_tile(num_pairs)
+    tiles = select_tile(num_pairs, tma=_tma_supported(device.index))
     assert tiles.fc1.block_m == tiles.fc2.block_m
     pdl = _pdl_kwargs(device)
 
