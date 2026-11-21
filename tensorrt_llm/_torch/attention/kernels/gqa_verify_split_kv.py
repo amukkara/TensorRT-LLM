@@ -19,14 +19,21 @@ A generation step of ``q_len`` query tokens per request (linear speculative veri
 to ``kv_len - q_len + j``. Three launches:
 
 * ``_append_kv_kernel`` writes the step's K / V rows into their pages;
-* ``_split_attn_kernel``: one program per (KV split, KV head, request) packs the ``q_len *
-  group`` query rows that share the KV head into one tile and streams its split of the cache;
-* ``_merge_kernel`` joins the splits by their base-2 log-sum-exp, one program per few query rows.
+* ``_split_attn_kernel``: one program per (KV split, KV head) packs the ``q_len * group`` query
+  rows of one request that share the KV head into one tile and streams its split of that
+  request's cache;
+* ``_merge_kernel`` joins a request's splits by their base-2 log-sum-exp, one program per few
+  query rows.
+
+Splits are balanced by length: the batch's KV pages are cut into chunks of one size, about
+``target`` of them per KV head, and a request gets as many splits as its pages fill chunks, so a
+long request no longer sets the kernel's tail. Each program finds its request and chunk from
+``kv_lens`` on the device (a prefix sum over the batch's requests).
 
 Every length and page index is read on the device (``kv_lens`` and the block-offset table), and
-the split count depends only on the batch shape, so a step can be captured in a CUDA graph and
-needs no host-side planning. The split count is a runtime kernel argument: a batch shape the graph
-warmup did not see (an eager mixed batch) compiles nothing new.
+the program count depends only on the batch shape, so a step can be captured in a CUDA graph and
+needs no host-side planning. The program count and the request count are runtime kernel arguments:
+a batch shape the graph warmup did not see (an eager mixed batch) compiles nothing new.
 """
 
 from __future__ import annotations
@@ -42,14 +49,17 @@ from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
 
 LOG2E = 1.4426950408889634
 
-MAX_SPLITS = 16
 MERGE_BLOCK_M = 4
 MERGE_NUM_WARPS = 4
 BLOCK_N = 32
 NUM_WARPS = 4
 NUM_STAGES = 3
 """Tile of the split kernel. H100 NVL, 16 requests x q_len 8, 16 query / 2 KV heads, head_dim 256,
-~5k cached tokens in 32-token pages: 78 us with 8 splits (XQA's HMMA spec-dec kernel: 352 us)."""
+2.7k-13k (mean 5.7k) cached tokens in 32-token pages: 87 us with length-balanced splits (one fixed
+split count per request: 124 us; XQA's HMMA spec-dec kernel: 352 us at ~5k tokens)."""
+MAX_ROWS_POW2 = 64
+"""Requests the in-kernel prefix sum covers without recompiling (a larger batch compiles once per
+power of two)."""
 
 
 @triton.jit
@@ -100,7 +110,22 @@ def _append_kv_kernel(
 
 # The split count follows the batch's row count; a constexpr would compile a kernel for every new
 # count in the middle of serving (eager mixed batches see counts the graph warmup did not).
-@triton.jit(do_not_specialize=["splits"])
+@triton.jit
+def _locate_split(kv_lens_ptr, rows, target, BLOCK_N: tl.constexpr, ROWS_POW2: tl.constexpr):
+    """The batch's split layout: per request (index ``r``) its KV length, its split count and the
+    end of its splits in the program order (an inclusive prefix sum), and the chunk size in blocks
+    of ``BLOCK_N``. About ``target`` chunks cover the batch; a request has at least one split."""
+    r = tl.arange(0, ROWS_POW2)
+    lens = tl.load(kv_lens_ptr + r, mask=r < rows, other=0)
+    blocks = tl.cdiv(lens, BLOCK_N)
+    chunk = tl.maximum(tl.cdiv(tl.sum(blocks), target), 1)
+    nsplit = tl.cdiv(blocks, chunk)
+    return r, lens, nsplit, tl.cumsum(nsplit, 0), chunk
+
+
+# The program count follows the batch's row count; a constexpr would compile a kernel for every new
+# count in the middle of serving (eager mixed batches see counts the graph warmup did not).
+@triton.jit(do_not_specialize=["rows", "target", "splits"])
 def _split_attn_kernel(
     qkv_ptr,
     qkv_tok_stride,
@@ -115,6 +140,8 @@ def _split_attn_kernel(
     o_part_ptr,
     lse_part_ptr,
     qk_scale_log2,
+    rows,
+    target,
     splits,
     OFFSET_DIV: tl.constexpr,
     Q_LEN: tl.constexpr,
@@ -123,6 +150,7 @@ def _split_attn_kernel(
     HEAD_DIM: tl.constexpr,
     TOKENS_PER_BLOCK: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    ROWS_POW2: tl.constexpr,
     PDL: tl.constexpr = False,
 ):
     if PDL:
@@ -130,13 +158,17 @@ def _split_attn_kernel(
         gdc_wait_with_memory_clobber()
     split = tl.program_id(0)
     kvh = tl.program_id(1)
-    row = tl.program_id(2)
     M: tl.constexpr = Q_LEN * GROUP
 
-    kv_len = tl.load(kv_lens_ptr + row)
-    blocks_per_split = tl.cdiv(tl.cdiv(kv_len, BLOCK_N), splits)
-    start = split * blocks_per_split * BLOCK_N
-    end = tl.minimum(kv_len, start + blocks_per_split * BLOCK_N)
+    # This program's request and chunk; programs past the batch's last split exit.
+    r, lens, nsplit, split_end, chunk = _locate_split(kv_lens_ptr, rows, target, BLOCK_N, ROWS_POW2)
+    row = tl.sum((split_end <= split).to(tl.int32))
+    if row >= rows:
+        return
+    is_row = r == row
+    kv_len = tl.sum(tl.where(is_row, lens, 0))
+    start = (split - tl.sum(tl.where(is_row, split_end - nsplit, 0))) * chunk * BLOCK_N
+    end = tl.minimum(kv_len, start + chunk * BLOCK_N)
 
     # Row m of the tile is query token m // GROUP of head kvh * GROUP + m % GROUP.
     m_idx = tl.arange(0, M)
@@ -179,7 +211,7 @@ def _split_attn_kernel(
         m_i = m_new
 
     # Normalized partial output and base-2 LSE; an empty split has LSE -inf.
-    part = (row * NUM_KV_HEADS + kvh) * splits + split
+    part = kvh * splits + split
     l_safe = tl.where(l_i == 0.0, 1.0, l_i)
     o_offs = part.to(tl.int64) * M * HEAD_DIM + m_idx[:, None] * HEAD_DIM + dims[None, :]
     tl.store(o_part_ptr + o_offs, acc / l_safe[:, None])
@@ -188,18 +220,23 @@ def _split_attn_kernel(
     )
 
 
-@triton.jit(do_not_specialize=["splits"])
+@triton.jit(do_not_specialize=["rows", "target", "splits"])
 def _merge_kernel(
     o_part_ptr,
     lse_part_ptr,
     out_ptr,
     out_tok_stride,
+    kv_lens_ptr,
+    rows,
+    target,
     splits,
     Q_LEN: tl.constexpr,
     GROUP: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    ROWS_POW2: tl.constexpr,
     PDL: tl.constexpr = False,
 ):
     if PDL:
@@ -211,13 +248,15 @@ def _merge_kernel(
     M: tl.constexpr = Q_LEN * GROUP
     m_idx = tl.program_id(2) * BLOCK_M + tl.arange(0, BLOCK_M)
     dims = tl.arange(0, HEAD_DIM)
-    base = (row * NUM_KV_HEADS + kvh) * splits
+    r, lens, nsplit, split_end, chunk = _locate_split(kv_lens_ptr, rows, target, BLOCK_N, ROWS_POW2)
+    count = tl.sum(tl.where(r == row, nsplit, 0))
+    base = kvh * splits + tl.sum(tl.where(r == row, split_end, 0)) - count
     lse_max = tl.full([BLOCK_M], float("-inf"), tl.float32)
-    for s in range(splits):
+    for s in range(count):
         lse_max = tl.maximum(lse_max, tl.load(lse_part_ptr + (base + s) * M + m_idx))
     acc = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
     wsum = tl.zeros([BLOCK_M], tl.float32)
-    for s in range(splits):
+    for s in range(count):
         w = tl.exp2(tl.load(lse_part_ptr + (base + s) * M + m_idx) - lse_max)
         o_offs = (base + s).to(tl.int64) * M * HEAD_DIM + m_idx[:, None] * HEAD_DIM + dims[None, :]
         acc += w[:, None] * tl.load(o_part_ptr + o_offs)
@@ -226,6 +265,7 @@ def _merge_kernel(
     out_offs = (row * Q_LEN + tok)[:, None].to(tl.int64) * out_tok_stride + (
         kvh * GROUP + m_idx % GROUP
     )[:, None] * HEAD_DIM
+    wsum = tl.where(wsum == 0.0, 1.0, wsum)
     tl.store(out_ptr + out_offs + dims[None, :], (acc / wsum[:, None]).to(out_ptr.dtype.element_ty))
 
 
@@ -243,9 +283,16 @@ def _use_pdl(device_index: int) -> bool:
     return get_env_enable_pdl() and _sm90_or_newer(device_index)
 
 
+def _split_target(rows: int, num_kv_heads: int, device_index: int) -> int:
+    """Chunks per KV head the batch's cache is cut into: with the up to ``rows`` extra splits that
+    rounding each request up to whole chunks adds (half of that on average), the programs fill two
+    per SM."""
+    return max(1, 2 * _num_sms(device_index) // num_kv_heads - rows // 2)
+
+
 def num_splits(rows: int, num_kv_heads: int, device: torch.device) -> int:
-    """KV splits for a batch shape: about two programs per SM, at most ``MAX_SPLITS``."""
-    return max(1, min(MAX_SPLITS, 2 * _num_sms(device.index or 0) // (rows * num_kv_heads)))
+    """Split programs per KV head for a batch shape: at most this many splits cover the requests."""
+    return _split_target(rows, num_kv_heads, device.index or 0) + rows
 
 
 def shape_supported(q_len: int, num_heads: int, num_kv_heads: int, head_dim: int) -> bool:
@@ -258,8 +305,8 @@ def shape_supported(q_len: int, num_heads: int, num_kv_heads: int, head_dim: int
 
 
 def allocate_workspace(n: int, m: int, head_dim: int, device) -> tuple:
-    """Partial outputs and LSEs ``(o_part, lse_part)`` for ``n >= rows * num_kv_heads * splits``
-    partial states of ``m = q_len * group`` rows."""
+    """Partial outputs and LSEs ``(o_part, lse_part)`` for ``n >= num_kv_heads * splits`` partial
+    states of ``m = q_len * group`` rows."""
     with torch.inference_mode(False):
         return (
             torch.empty((n, m, head_dim), dtype=torch.float32, device=device),
@@ -292,7 +339,7 @@ def gqa_verify_attention(
             page is ``entry // offset_div``.
         kv_lens: [rows] int32 device KV lengths including the step's ``q_len`` tokens.
         splits: ``num_splits(rows, num_kv_heads, device)``.
-        workspace: ``allocate_workspace(n, m, head_dim, ...)`` with ``n >= rows * num_kv_heads * splits``.
+        workspace: ``allocate_workspace(n, m, head_dim, ...)`` with ``n >= num_kv_heads * splits``.
     """
     head_dim = pool.shape[-1]
     tokens_per_block = pool.shape[3]
@@ -310,16 +357,20 @@ def gqa_verify_attention(
         **pdl,
     )  # fmt: skip
     o_part, lse_part = workspace
-    _split_attn_kernel[(splits, num_kv_heads, rows)](
+    target = splits - rows
+    assert target >= 1, "splits must come from num_splits"
+    rows_pow2 = max(MAX_ROWS_POW2, triton.next_power_of_2(rows))
+    _split_attn_kernel[(splits, num_kv_heads)](
         qkv, qkv.stride(0), pool, *pool_strides, block_offsets, block_offsets.stride(0), kv_lens,
-        o_part, lse_part, sm_scale * LOG2E,
+        o_part, lse_part, sm_scale * LOG2E, rows, target,
         splits, OFFSET_DIV=offset_div, Q_LEN=q_len, GROUP=group, NUM_KV_HEADS=num_kv_heads,
-        HEAD_DIM=head_dim, TOKENS_PER_BLOCK=tokens_per_block, BLOCK_N=BLOCK_N,
+        HEAD_DIM=head_dim, TOKENS_PER_BLOCK=tokens_per_block, BLOCK_N=BLOCK_N, ROWS_POW2=rows_pow2,
         num_warps=NUM_WARPS, num_stages=NUM_STAGES, **pdl,
     )  # fmt: skip
     merge_block_m = min(q_len * group, MERGE_BLOCK_M)
     _merge_kernel[(num_kv_heads, rows, q_len * group // merge_block_m)](
-        o_part, lse_part, out, out.stride(0), splits,
+        o_part, lse_part, out, out.stride(0), kv_lens, rows, target, splits,
         Q_LEN=q_len, GROUP=group, NUM_KV_HEADS=num_kv_heads, HEAD_DIM=head_dim,
-        BLOCK_M=merge_block_m, num_warps=MERGE_NUM_WARPS, **pdl,
+        BLOCK_M=merge_block_m, BLOCK_N=BLOCK_N, ROWS_POW2=rows_pow2, num_warps=MERGE_NUM_WARPS,
+        **pdl,
     )  # fmt: skip

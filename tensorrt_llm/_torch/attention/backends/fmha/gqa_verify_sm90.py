@@ -68,7 +68,7 @@ _RETIRED_WORKSPACES: List[tuple] = []
 def _workspace(kernels, rows, splits, q_len, num_heads, num_kv_heads, head_dim, device) -> tuple:
     m = q_len * (num_heads // num_kv_heads)
     key = (device, m, head_dim)
-    need = rows * num_kv_heads * splits
+    need = num_kv_heads * splits
     workspace = _WORKSPACES.get(key)
     if workspace is not None and workspace[0].shape[0] >= need:
         return workspace
@@ -77,8 +77,12 @@ def _workspace(kernels, rows, splits, q_len, num_heads, num_kv_heads, head_dim, 
             f"{LIB_NAME}: workspace for {rows} rows requested during CUDA graph capture; "
             "the capture warmup must run this shape first."
         )
-    # Splits keep rows * num_kv_heads * splits near two programs per SM, so most shapes fit.
-    capacity = max(need, 2 * torch.cuda.get_device_properties(device).multi_processor_count)
+    # Splits keep num_kv_heads * splits near two programs per SM plus the batch's requests.
+    capacity = max(
+        need,
+        2 * torch.cuda.get_device_properties(device).multi_processor_count
+        + num_kv_heads * kernels.MAX_ROWS_POW2,
+    )
     if workspace is not None:
         _RETIRED_WORKSPACES.append(workspace)
     workspace = kernels.allocate_workspace(capacity, m, head_dim, device)
