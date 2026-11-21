@@ -16,13 +16,15 @@ from ..cute_dsl_utils import IS_CUTLASS_DSL_RUBIN_AVAILABLE
 from ..distributed import AllReduceParams
 from ..model_config import ModelConfig
 from ..peft.lora.layer import LoraLayer, LoraModuleType
-from ..utils import Fp4QuantizedTensor
+from ..utils import Fp4QuantizedTensor, Fp8PerTokenQuantizedTensor
 from .gate_up_swiglu_quack import (gate_up_swiglu_quack_available,
                                    gate_up_swiglu_quack_bf16,
                                    gate_up_swiglu_quack_shape_ok)
-from .linear import (Linear, TensorParallelMode, WeightMode,
-                     WeightsLoadingConfig, is_static_nvfp4_input_eligible)
+from .linear import (FP8RowwiseLinearMethod, Linear, TensorParallelMode,
+                     WeightMode, WeightsLoadingConfig,
+                     is_static_nvfp4_input_eligible)
 from .swiglu import swiglu, swiglu_2in
+from .swiglu_fp8_per_token import silu_and_mul_fp8_per_token
 
 
 class GatedMLP(nn.Module):
@@ -441,6 +443,16 @@ class GatedMLP(nn.Module):
         return (is_sm_100f() and not self.down_proj.use_cute_dsl_blockscaling_mm
                 and not self.down_proj.disable_deep_gemm)
 
+    def _can_fuse_swiglu_fp8_per_token(self, h1: torch.Tensor) -> bool:
+        """Whether down_proj is FP8 rowwise with dynamic per-token activation scales, so SwiGLU
+        can emit its quantized input directly."""
+        return (self.activation == F.silu and self._is_plain_swiglu()
+                and self.swiglu_limit is None
+                and type(self.down_proj.quant_method) is FP8RowwiseLinearMethod
+                and not FP8RowwiseLinearMethod.use_tunable_quantize
+                and h1.dtype in (torch.bfloat16, torch.float16)
+                and h1.stride(-1) == 1)
+
     def _can_fuse_swiglu_nvfp4_quant(self) -> bool:
         return (get_sm_version() >= 100 and self.activation == F.silu
                 and self._is_plain_swiglu() and self.swiglu_limit is None
@@ -577,6 +589,11 @@ class GatedMLP(nn.Module):
                 h2_fp4, h2_sf = torch.ops.trtllm.swiglu_nvfp4_quantize(
                     h1, self.down_proj.input_scale)
                 h2 = Fp4QuantizedTensor(h2_fp4.view(torch.uint8), h2_sf)
+            elif self._can_fuse_swiglu_fp8_per_token(h1):
+                if h1.dim() > 2:
+                    fused_output_shape = h1.shape[:-1]
+                    h1 = h1.reshape(-1, h1.shape[-1])
+                h2 = Fp8PerTokenQuantizedTensor(*silu_and_mul_fp8_per_token(h1))
             else:
                 h2 = self._apply_activation(h1)
 
