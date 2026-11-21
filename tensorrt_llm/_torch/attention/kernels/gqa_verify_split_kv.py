@@ -21,11 +21,12 @@ to ``kv_len - q_len + j``. Three launches:
 * ``_append_kv_kernel`` writes the step's K / V rows into their pages;
 * ``_split_attn_kernel``: one program per (KV split, KV head, request) packs the ``q_len *
   group`` query rows that share the KV head into one tile and streams its split of the cache;
-* ``_merge_kernel`` joins the splits by their base-2 log-sum-exp.
+* ``_merge_kernel`` joins the splits by their base-2 log-sum-exp, one program per few query rows.
 
 Every length and page index is read on the device (``kv_lens`` and the block-offset table), and
 the split count depends only on the batch shape, so a step can be captured in a CUDA graph and
-needs no host-side planning.
+needs no host-side planning. The split count is a runtime kernel argument: a batch shape the graph
+warmup did not see (an eager mixed batch) compiles nothing new.
 """
 
 from __future__ import annotations
@@ -39,11 +40,13 @@ import triton.language as tl
 LOG2E = 1.4426950408889634
 
 MAX_SPLITS = 16
+MERGE_BLOCK_M = 4
+MERGE_NUM_WARPS = 4
 BLOCK_N = 32
 NUM_WARPS = 4
 NUM_STAGES = 3
 """Tile of the split kernel. H100 NVL, 16 requests x q_len 8, 16 query / 2 KV heads, head_dim 256,
-~5k cached tokens in 32-token pages: 83 us with 8 splits (XQA's HMMA spec-dec kernel: 352 us)."""
+~5k cached tokens in 32-token pages: 78 us with 8 splits (XQA's HMMA spec-dec kernel: 352 us)."""
 
 
 @triton.jit
@@ -88,7 +91,9 @@ def _append_kv_kernel(
     tl.store(dst + pool_kv_stride, tl.load(src + V_COL, mask=mask), mask=mask)
 
 
-@triton.jit
+# The split count follows the batch's row count; a constexpr would compile a kernel for every new
+# count in the middle of serving (eager mixed batches see counts the graph warmup did not).
+@triton.jit(do_not_specialize=["splits"])
 def _split_attn_kernel(
     qkv_ptr,
     qkv_tok_stride,
@@ -103,8 +108,8 @@ def _split_attn_kernel(
     o_part_ptr,
     lse_part_ptr,
     qk_scale_log2,
+    splits,
     OFFSET_DIV: tl.constexpr,
-    SPLITS: tl.constexpr,
     Q_LEN: tl.constexpr,
     GROUP: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
@@ -118,7 +123,7 @@ def _split_attn_kernel(
     M: tl.constexpr = Q_LEN * GROUP
 
     kv_len = tl.load(kv_lens_ptr + row)
-    blocks_per_split = tl.cdiv(tl.cdiv(kv_len, BLOCK_N), SPLITS)
+    blocks_per_split = tl.cdiv(tl.cdiv(kv_len, BLOCK_N), splits)
     start = split * blocks_per_split * BLOCK_N
     end = tl.minimum(kv_len, start + blocks_per_split * BLOCK_N)
 
@@ -163,7 +168,7 @@ def _split_attn_kernel(
         m_i = m_new
 
     # Normalized partial output and base-2 LSE; an empty split has LSE -inf.
-    part = (row * NUM_KV_HEADS + kvh) * SPLITS + split
+    part = (row * NUM_KV_HEADS + kvh) * splits + split
     l_safe = tl.where(l_i == 0.0, 1.0, l_i)
     o_offs = part.to(tl.int64) * M * HEAD_DIM + m_idx[:, None] * HEAD_DIM + dims[None, :]
     tl.store(o_part_ptr + o_offs, acc / l_safe[:, None])
@@ -172,31 +177,32 @@ def _split_attn_kernel(
     )
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["splits"])
 def _merge_kernel(
     o_part_ptr,
     lse_part_ptr,
     out_ptr,
     out_tok_stride,
-    SPLITS: tl.constexpr,
+    splits,
     Q_LEN: tl.constexpr,
     GROUP: tl.constexpr,
     NUM_KV_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
+    BLOCK_M: tl.constexpr,
 ):
-    # One program per (KV head, request): its Q_LEN * GROUP output rows.
+    # One program per (KV head, request, BLOCK_M of its Q_LEN * GROUP output rows).
     kvh = tl.program_id(0)
     row = tl.program_id(1)
     M: tl.constexpr = Q_LEN * GROUP
-    m_idx = tl.arange(0, M)
+    m_idx = tl.program_id(2) * BLOCK_M + tl.arange(0, BLOCK_M)
     dims = tl.arange(0, HEAD_DIM)
-    base = (row * NUM_KV_HEADS + kvh) * SPLITS
-    lse_max = tl.full([M], float("-inf"), tl.float32)
-    for s in tl.static_range(SPLITS):
+    base = (row * NUM_KV_HEADS + kvh) * splits
+    lse_max = tl.full([BLOCK_M], float("-inf"), tl.float32)
+    for s in range(splits):
         lse_max = tl.maximum(lse_max, tl.load(lse_part_ptr + (base + s) * M + m_idx))
-    acc = tl.zeros([M, HEAD_DIM], tl.float32)
-    wsum = tl.zeros([M], tl.float32)
-    for s in tl.static_range(SPLITS):
+    acc = tl.zeros([BLOCK_M, HEAD_DIM], tl.float32)
+    wsum = tl.zeros([BLOCK_M], tl.float32)
+    for s in range(splits):
         w = tl.exp2(tl.load(lse_part_ptr + (base + s) * M + m_idx) - lse_max)
         o_offs = (base + s).to(tl.int64) * M * HEAD_DIM + m_idx[:, None] * HEAD_DIM + dims[None, :]
         acc += w[:, None] * tl.load(o_part_ptr + o_offs)
@@ -279,12 +285,13 @@ def gqa_verify_attention(
     _split_attn_kernel[(splits, num_kv_heads, rows)](
         qkv, qkv.stride(0), pool, *pool_strides, block_offsets, block_offsets.stride(0), kv_lens,
         o_part, lse_part, sm_scale * LOG2E,
-        OFFSET_DIV=offset_div, SPLITS=splits, Q_LEN=q_len, GROUP=group, NUM_KV_HEADS=num_kv_heads,
+        splits, OFFSET_DIV=offset_div, Q_LEN=q_len, GROUP=group, NUM_KV_HEADS=num_kv_heads,
         HEAD_DIM=head_dim, TOKENS_PER_BLOCK=tokens_per_block, BLOCK_N=BLOCK_N,
         num_warps=NUM_WARPS, num_stages=NUM_STAGES,
     )  # fmt: skip
-    _merge_kernel[(num_kv_heads, rows)](
-        o_part, lse_part, out, out.stride(0),
-        SPLITS=splits, Q_LEN=q_len, GROUP=group, NUM_KV_HEADS=num_kv_heads, HEAD_DIM=head_dim,
-        num_warps=8,
+    merge_block_m = min(q_len * group, MERGE_BLOCK_M)
+    _merge_kernel[(num_kv_heads, rows, q_len * group // merge_block_m)](
+        o_part, lse_part, out, out.stride(0), splits,
+        Q_LEN=q_len, GROUP=group, NUM_KV_HEADS=num_kv_heads, HEAD_DIM=head_dim,
+        BLOCK_M=merge_block_m, num_warps=MERGE_NUM_WARPS,
     )  # fmt: skip
