@@ -305,11 +305,12 @@ def _eager_fusion_enabled(enable_attention_dp: bool) -> bool:
 
 
 class _Fp8HiddenStates(NamedTuple):
-    """A BF16 activation with its E4M3 copy at the static input scale of the
-    FP8 Linear that reads it, made by a fused all-reduce or a standalone norm."""
+    """A BF16 activation with its E4M3 copy for the FP8 Linear that reads it: at that Linear's static
+    input scale (a tensor), made by a fused all-reduce or a standalone norm, or with per-token scales
+    (``Fp8PerTokenQuantizedTensor``) for an FP8 rowwise Linear, made by the norm."""
 
     hidden_states: torch.Tensor
-    fp8: torch.Tensor
+    fp8: Union[torch.Tensor, Fp8PerTokenQuantizedTensor]
 
 
 def _allreduce_fp8_payload(model_config: ModelConfig) -> bool:
@@ -1199,7 +1200,9 @@ class Qwen3NextSparseMoeBlock(nn.Module):
         # Otherwise the E4M3 copy the post-attention norm wrote, if any.
         if (dual_quant is None and shared_expert_fp8 is not None
                 and not use_dp_padding and not lora_params):
-            shared_input = shared_expert_fp8.view(-1, self.hidden_dim)
+            shared_input = (shared_expert_fp8 if isinstance(
+                shared_expert_fp8, Fp8PerTokenQuantizedTensor) else
+                            shared_expert_fp8.view(-1, self.hidden_dim))
 
         # On the fold path the experts may write their FC2 rows into the
         # Lamport buffer, which the MoE-output all-reduce polls; the shared
@@ -1556,10 +1559,19 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
         if isinstance(hidden_states, Fp8NormOutput):
             # The norm also wrote the shared expert's E4M3 input.
             fp8, hidden_states = hidden_states
+        elif isinstance(hidden_states, Fp8PerTokenQuantizedTensor):
+            # Likewise with per-token scales (FP8 rowwise gate_up_proj).
+            fp8 = Fp8PerTokenQuantizedTensor(hidden_states.fp8_tensor,
+                                             hidden_states.per_token_scale)
+            hidden_states = hidden_states.unquantized_hidden_states
         if kept_rows is not None:
             hidden_states, residual = gather_rows2(hidden_states, residual,
                                                    kept_rows.ids)
-            if fp8 is not None:
+            if isinstance(fp8, Fp8PerTokenQuantizedTensor):
+                fp8 = Fp8PerTokenQuantizedTensor(
+                    fp8.fp8_tensor.index_select(0, kept_rows.ids),
+                    fp8.per_token_scale.index_select(0, kept_rows.ids))
+            elif fp8 is not None:
                 fp8 = fp8.index_select(0, kept_rows.ids)
             if kept_rows.all_rank_counts is not None:
                 attn_metadata.all_rank_num_tokens = kept_rows.all_rank_counts
@@ -2529,9 +2541,27 @@ class Qwen3NextForCausalLM(SpecDecOneEngineForCausalLM[Qwen3NextModel,
                 if self_attn is not None:
                     layer.input_layernorm.fp8_per_token_out = isinstance(
                         self_attn.qkv_proj.quant_method, FP8RowwiseLinearMethod)
+        # Quantize per token in the post-attention norm when the shared
+        # expert's gate_up_proj is FP8 rowwise and reads the norm's rows as they
+        # are (no LoRA, attention-DP padding or fused pre-MoE all-reduce).
+        mapping = self.model_config.mapping
+        if (self.model_config.lora_config is None and not _moe_uses_dp_padding(
+                mapping.enable_attention_dp, mapping.tp_size)):
+            for layer in self.model.layers[:self.config.num_hidden_layers]:
+                norm = getattr(layer, "post_attention_layernorm", None)
+                mlp = getattr(layer, "mlp", None)
+                shared_expert = getattr(mlp, "shared_expert", None)
+                if (isinstance(mlp, Qwen3NextSparseMoeBlock)
+                        and shared_expert is not None
+                        and isinstance(norm, RMSNorm)
+                        and not layer.fusion_config.PRE_MOE_FUSION
+                        and norm.fp8_scale is None and not norm.is_nvfp4
+                        and mlp._shared_expert_low_m is None
+                        and type(shared_expert.gate_up_proj.quant_method)
+                        is FP8RowwiseLinearMethod):
+                    norm.fp8_per_token_out = True
         # Fold the shared-expert gate and residual add into the next layer's
         # input norm where no MoE-output all-reduce or other post-MoE fold runs.
-        mapping = self.model_config.mapping
         for layer in self.model.layers[:self.config.num_hidden_layers]:
             norm = getattr(layer, "next_layer_layernorm", None)
             mlp = getattr(layer, "mlp", None)
