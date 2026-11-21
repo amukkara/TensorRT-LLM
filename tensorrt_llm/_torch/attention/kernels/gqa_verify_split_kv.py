@@ -1,0 +1,290 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+# http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+"""Split-KV GQA attention for uniform multi-token generation over a paged 16-bit KV cache.
+
+A generation step of ``q_len`` query tokens per request (linear speculative verification, or
+``q_len == 1`` decode) attends the request's cache causally: query token ``j`` sees positions up
+to ``kv_len - q_len + j``. Three launches:
+
+* ``_append_kv_kernel`` writes the step's K / V rows into their pages;
+* ``_split_attn_kernel``: one program per (KV split, KV head, request) packs the ``q_len *
+  group`` query rows that share the KV head into one tile and streams its split of the cache;
+* ``_merge_kernel`` joins the splits by their base-2 log-sum-exp.
+
+Every length and page index is read on the device (``kv_lens`` and the block-offset table), and
+the split count depends only on the batch shape, so a step can be captured in a CUDA graph and
+needs no host-side planning.
+"""
+
+from __future__ import annotations
+
+import functools
+
+import torch
+import triton
+import triton.language as tl
+
+LOG2E = 1.4426950408889634
+
+MAX_SPLITS = 16
+BLOCK_N = 32
+NUM_WARPS = 4
+NUM_STAGES = 3
+"""Tile of the split kernel. H100 NVL, 16 requests x q_len 8, 16 query / 2 KV heads, head_dim 256,
+~5k cached tokens in 32-token pages: 83 us with 8 splits (XQA's HMMA spec-dec kernel: 352 us)."""
+
+
+@triton.jit
+def _append_kv_kernel(
+    qkv_ptr,
+    qkv_tok_stride,
+    pool_ptr,
+    pool_page_stride,
+    pool_kv_stride,
+    pool_head_stride,
+    pool_slot_stride,
+    offsets_ptr,
+    offsets_row_stride,
+    kv_lens_ptr,
+    K_COL: tl.constexpr,
+    V_COL: tl.constexpr,
+    OFFSET_DIV: tl.constexpr,
+    Q_LEN: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    BLOCK_KV_HEADS: tl.constexpr,
+    TOKENS_PER_BLOCK: tl.constexpr,
+):
+    # Program t writes token t = row * Q_LEN + j at position kv_len - Q_LEN + j of its row.
+    t = tl.program_id(0)
+    row = t // Q_LEN
+    pos = tl.load(kv_lens_ptr + row) - Q_LEN + t % Q_LEN
+    entry = tl.load(offsets_ptr + row.to(tl.int64) * offsets_row_stride + pos // TOKENS_PER_BLOCK)
+    page = (entry // OFFSET_DIV).to(tl.int64)
+    heads = tl.arange(0, BLOCK_KV_HEADS)
+    dims = tl.arange(0, HEAD_DIM)
+    mask = heads[:, None] < NUM_KV_HEADS
+    src = qkv_ptr + t.to(tl.int64) * qkv_tok_stride + heads[:, None] * HEAD_DIM + dims[None, :]
+    dst = (
+        pool_ptr
+        + page * pool_page_stride
+        + heads[:, None] * pool_head_stride
+        + (pos % TOKENS_PER_BLOCK) * pool_slot_stride
+        + dims[None, :]
+    )
+    tl.store(dst, tl.load(src + K_COL, mask=mask), mask=mask)
+    tl.store(dst + pool_kv_stride, tl.load(src + V_COL, mask=mask), mask=mask)
+
+
+@triton.jit
+def _split_attn_kernel(
+    qkv_ptr,
+    qkv_tok_stride,
+    pool_ptr,
+    pool_page_stride,
+    pool_kv_stride,
+    pool_head_stride,
+    pool_slot_stride,
+    offsets_ptr,
+    offsets_row_stride,
+    kv_lens_ptr,
+    o_part_ptr,
+    lse_part_ptr,
+    qk_scale_log2,
+    OFFSET_DIV: tl.constexpr,
+    SPLITS: tl.constexpr,
+    Q_LEN: tl.constexpr,
+    GROUP: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+    TOKENS_PER_BLOCK: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+):
+    split = tl.program_id(0)
+    kvh = tl.program_id(1)
+    row = tl.program_id(2)
+    M: tl.constexpr = Q_LEN * GROUP
+
+    kv_len = tl.load(kv_lens_ptr + row)
+    blocks_per_split = tl.cdiv(tl.cdiv(kv_len, BLOCK_N), SPLITS)
+    start = split * blocks_per_split * BLOCK_N
+    end = tl.minimum(kv_len, start + blocks_per_split * BLOCK_N)
+
+    # Row m of the tile is query token m // GROUP of head kvh * GROUP + m % GROUP.
+    m_idx = tl.arange(0, M)
+    tok = m_idx // GROUP
+    dims = tl.arange(0, HEAD_DIM)
+    q_offs = (row * Q_LEN + tok)[:, None].to(tl.int64) * qkv_tok_stride + (
+        kvh * GROUP + m_idx % GROUP
+    )[:, None] * HEAD_DIM
+    q = tl.load(qkv_ptr + q_offs + dims[None, :])
+    q_pos = kv_len - Q_LEN + tok
+
+    m_i = tl.full([M], float("-inf"), tl.float32)
+    l_i = tl.zeros([M], tl.float32)
+    acc = tl.zeros([M, HEAD_DIM], tl.float32)
+
+    n_offs = tl.arange(0, BLOCK_N)
+    offsets_row = offsets_ptr + row.to(tl.int64) * offsets_row_stride
+    head_base = pool_ptr + kvh.to(tl.int64) * pool_head_stride
+    for n0 in range(start, end, BLOCK_N):
+        n = n0 + n_offs
+        valid = n < end
+        entry = tl.load(offsets_row + n // TOKENS_PER_BLOCK, mask=valid, other=0)
+        kv_off = (entry // OFFSET_DIV).to(tl.int64) * pool_page_stride + (
+            n % TOKENS_PER_BLOCK
+        ) * pool_slot_stride
+        k = tl.load(head_base + kv_off[:, None] + dims[None, :], mask=valid[:, None], other=0.0)
+        s = tl.dot(q, tl.trans(k)) * qk_scale_log2
+        s = tl.where(valid[None, :] & (n[None, :] <= q_pos[:, None]), s, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(s, 1))
+        m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
+        alpha = tl.exp2(m_i - m_safe)
+        p = tl.exp2(s - m_safe[:, None])
+        l_i = l_i * alpha + tl.sum(p, 1)
+        v = tl.load(
+            head_base + pool_kv_stride + kv_off[:, None] + dims[None, :],
+            mask=valid[:, None],
+            other=0.0,
+        )
+        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        m_i = m_new
+
+    # Normalized partial output and base-2 LSE; an empty split has LSE -inf.
+    part = (row * NUM_KV_HEADS + kvh) * SPLITS + split
+    l_safe = tl.where(l_i == 0.0, 1.0, l_i)
+    o_offs = part.to(tl.int64) * M * HEAD_DIM + m_idx[:, None] * HEAD_DIM + dims[None, :]
+    tl.store(o_part_ptr + o_offs, acc / l_safe[:, None])
+    tl.store(
+        lse_part_ptr + part * M + m_idx, tl.where(l_i == 0.0, float("-inf"), m_i + tl.log2(l_safe))
+    )
+
+
+@triton.jit
+def _merge_kernel(
+    o_part_ptr,
+    lse_part_ptr,
+    out_ptr,
+    out_tok_stride,
+    SPLITS: tl.constexpr,
+    Q_LEN: tl.constexpr,
+    GROUP: tl.constexpr,
+    NUM_KV_HEADS: tl.constexpr,
+    HEAD_DIM: tl.constexpr,
+):
+    # One program per (KV head, request): its Q_LEN * GROUP output rows.
+    kvh = tl.program_id(0)
+    row = tl.program_id(1)
+    M: tl.constexpr = Q_LEN * GROUP
+    m_idx = tl.arange(0, M)
+    dims = tl.arange(0, HEAD_DIM)
+    base = (row * NUM_KV_HEADS + kvh) * SPLITS
+    lse_max = tl.full([M], float("-inf"), tl.float32)
+    for s in tl.static_range(SPLITS):
+        lse_max = tl.maximum(lse_max, tl.load(lse_part_ptr + (base + s) * M + m_idx))
+    acc = tl.zeros([M, HEAD_DIM], tl.float32)
+    wsum = tl.zeros([M], tl.float32)
+    for s in tl.static_range(SPLITS):
+        w = tl.exp2(tl.load(lse_part_ptr + (base + s) * M + m_idx) - lse_max)
+        o_offs = (base + s).to(tl.int64) * M * HEAD_DIM + m_idx[:, None] * HEAD_DIM + dims[None, :]
+        acc += w[:, None] * tl.load(o_part_ptr + o_offs)
+        wsum += w
+    tok = m_idx // GROUP
+    out_offs = (row * Q_LEN + tok)[:, None].to(tl.int64) * out_tok_stride + (
+        kvh * GROUP + m_idx % GROUP
+    )[:, None] * HEAD_DIM
+    tl.store(out_ptr + out_offs + dims[None, :], (acc / wsum[:, None]).to(out_ptr.dtype.element_ty))
+
+
+@functools.lru_cache(maxsize=8)
+def _num_sms(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+def num_splits(rows: int, num_kv_heads: int, device: torch.device) -> int:
+    """KV splits for a batch shape: about two programs per SM, at most ``MAX_SPLITS``."""
+    return max(1, min(MAX_SPLITS, 2 * _num_sms(device.index or 0) // (rows * num_kv_heads)))
+
+
+def shape_supported(q_len: int, num_heads: int, num_kv_heads: int, head_dim: int) -> bool:
+    """Whether the kernels take this head geometry (power-of-two tiles, up to 128 query rows)."""
+    if num_kv_heads <= 0 or num_heads % num_kv_heads:
+        return False
+    rows = q_len * (num_heads // num_kv_heads)
+    pow2 = lambda x: x > 0 and x & (x - 1) == 0  # noqa: E731
+    return pow2(rows) and 16 <= rows <= 128 and pow2(head_dim) and 64 <= head_dim <= 256
+
+
+def allocate_workspace(n: int, m: int, head_dim: int, device) -> tuple:
+    """Partial outputs and LSEs ``(o_part, lse_part)`` for ``n >= rows * num_kv_heads * splits``
+    partial states of ``m = q_len * group`` rows."""
+    with torch.inference_mode(False):
+        return (
+            torch.empty((n, m, head_dim), dtype=torch.float32, device=device),
+            torch.empty((n, m), dtype=torch.float32, device=device),
+        )
+
+
+def gqa_verify_attention(
+    qkv: torch.Tensor,
+    out: torch.Tensor,
+    pool: torch.Tensor,
+    block_offsets: torch.Tensor,
+    offset_div: int,
+    kv_lens: torch.Tensor,
+    q_len: int,
+    num_heads: int,
+    num_kv_heads: int,
+    sm_scale: float,
+    splits: int,
+    workspace: tuple,
+) -> None:
+    """Append the step's K / V and attend every request's cache.
+
+    Args:
+        qkv: [rows * q_len, (num_heads + 2 * num_kv_heads) * head_dim] packed Q, K, V (QK-norm and
+            rotary embedding applied).
+        out: [rows * q_len, num_heads * head_dim] output.
+        pool: [pages, 2, num_kv_heads, tokens_per_block, head_dim] layer pool (HND).
+        block_offsets: [rows, max_blocks] block-offset entries of the requests' K pages; a pool
+            page is ``entry // offset_div``.
+        kv_lens: [rows] int32 device KV lengths including the step's ``q_len`` tokens.
+        splits: ``num_splits(rows, num_kv_heads, device)``.
+        workspace: ``allocate_workspace(n, m, head_dim, ...)`` with ``n >= rows * num_kv_heads * splits``.
+    """
+    head_dim = pool.shape[-1]
+    tokens_per_block = pool.shape[3]
+    rows = qkv.shape[0] // q_len
+    group = num_heads // num_kv_heads
+    pool_strides = (pool.stride(0), pool.stride(1), pool.stride(2), pool.stride(3))
+    _append_kv_kernel[(rows * q_len,)](
+        qkv, qkv.stride(0), pool, *pool_strides, block_offsets, block_offsets.stride(0), kv_lens,
+        K_COL=num_heads * head_dim, V_COL=(num_heads + num_kv_heads) * head_dim,
+        OFFSET_DIV=offset_div, Q_LEN=q_len, NUM_KV_HEADS=num_kv_heads, HEAD_DIM=head_dim,
+        BLOCK_KV_HEADS=triton.next_power_of_2(num_kv_heads), TOKENS_PER_BLOCK=tokens_per_block,
+    )  # fmt: skip
+    o_part, lse_part = workspace
+    _split_attn_kernel[(splits, num_kv_heads, rows)](
+        qkv, qkv.stride(0), pool, *pool_strides, block_offsets, block_offsets.stride(0), kv_lens,
+        o_part, lse_part, sm_scale * LOG2E,
+        OFFSET_DIV=offset_div, SPLITS=splits, Q_LEN=q_len, GROUP=group, NUM_KV_HEADS=num_kv_heads,
+        HEAD_DIM=head_dim, TOKENS_PER_BLOCK=tokens_per_block, BLOCK_N=BLOCK_N,
+        num_warps=NUM_WARPS, num_stages=NUM_STAGES,
+    )  # fmt: skip
+    _merge_kernel[(num_kv_heads, rows)](
+        o_part, lse_part, out, out.stride(0),
+        SPLITS=splits, Q_LEN=q_len, GROUP=group, NUM_KV_HEADS=num_kv_heads, HEAD_DIM=head_dim,
+        num_warps=8,
+    )  # fmt: skip
