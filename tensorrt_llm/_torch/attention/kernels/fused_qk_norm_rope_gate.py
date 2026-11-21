@@ -34,6 +34,8 @@ import triton.language.extra.libdevice as tldevice
 from ...distributed.ll_exchange import ll_pos_gather
 from ...flashinfer_utils import get_env_enable_pdl
 from ...modules.fla.op import gdc_wait_with_memory_clobber
+from ...modules.rms_norm_fp8_per_token import FP8_MIN_SCALE, _quantize_fp8_per_token
+from ...modules.swiglu_fp8_per_token import _round as _round_to
 
 if TYPE_CHECKING:
     from triton.compiler import CompiledKernel
@@ -1395,6 +1397,104 @@ def _(
     attention_output: torch.Tensor, gate: torch.Tensor, input_scale: torch.Tensor
 ) -> torch.Tensor:
     return torch.empty_like(attention_output, dtype=torch.float8_e4m3fn)
+
+
+@triton.jit
+def _sigmoid_mul_fp8_per_token_kernel(
+    q_ptr,
+    s_ptr,
+    attention_ptr,
+    gate_ptr,
+    q_stride_token,
+    attention_stride_token,
+    gate_stride_token,
+    gate_stride_head,
+    hidden_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    BLOCK: tl.constexpr,
+    MIN_SCALE: tl.constexpr,
+    LAUNCH_WITH_PDL: tl.constexpr = False,
+) -> None:
+    """One token's ``attention * sigmoid(gate)``, rounded to the attention dtype as the in-place gate kernel
+    stores it, then quantized to E4M3 with one scale for the token (``_quantize_fp8_per_token``)."""
+    if LAUNCH_WITH_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+    token = tl.program_id(0).to(tl.int64)
+    offsets = tl.arange(0, BLOCK)
+    mask = offsets < hidden_size
+    head = offsets // head_dim
+    dim = offsets - head * head_dim
+    if LAUNCH_WITH_PDL:
+        gdc_wait_with_memory_clobber()
+    attention = tl.load(
+        attention_ptr + token * attention_stride_token + offsets, mask=mask, other=0.0
+    ).to(tl.float32)
+    gate = tl.load(
+        gate_ptr + token * gate_stride_token + head * gate_stride_head + dim, mask=mask, other=0.0
+    ).to(tl.float32)
+    y = _round_to(attention * tl.sigmoid(gate), attention_ptr.dtype.element_ty)
+    q, scale = _quantize_fp8_per_token(tl.where(mask, y, 0.0), MIN_SCALE)
+    tl.store(q_ptr + token * q_stride_token + offsets, q.to(q_ptr.dtype.element_ty), mask=mask)
+    tl.store(s_ptr + token, scale)
+
+
+@torch.library.custom_op("trtllm::fused_sigmoid_mul_fp8_per_token", mutates_args=())
+def fused_sigmoid_mul_fp8_per_token(
+    attention_output: torch.Tensor,
+    gate: torch.Tensor,
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``vectorized_per_token_fp8_quant(attention_output * sigmoid(gate))`` in one kernel: the E4M3 input and
+    per-token scales ``[num_tokens, 1]`` of an FP8 rowwise o_proj, bit for bit the in-place gate kernel followed
+    by that quantization."""
+    assert attention_output.dim() == 2 and attention_output.stride(-1) == 1
+    assert attention_output.dtype in (torch.bfloat16, torch.float16)
+    num_tokens, hidden_size = attention_output.shape
+    if gate.dim() == 3:
+        assert gate.shape[0] == num_tokens and gate.shape[1] * gate.shape[2] == hidden_size
+        assert gate.stride(-1) == 1
+        head_dim, gate_stride_token, gate_stride_head = (
+            gate.shape[2],
+            gate.stride(0),
+            gate.stride(1),
+        )
+    else:
+        assert gate.dim() == 2 and gate.shape == attention_output.shape and gate.stride(-1) == 1
+        head_dim, gate_stride_token, gate_stride_head = hidden_size, gate.stride(0), hidden_size
+    q = torch.empty_like(attention_output, dtype=torch.float8_e4m3fn)
+    scale = torch.empty((num_tokens, 1), dtype=torch.float32, device=attention_output.device)
+    if num_tokens == 0:
+        return q, scale
+    pdl_kwargs = (
+        dict(LAUNCH_WITH_PDL=True, launch_pdl=True)
+        if _sigmoid_mul_pdl(attention_output.device.index)
+        else {}
+    )
+    block = triton.next_power_of_2(hidden_size)
+    _sigmoid_mul_fp8_per_token_kernel[(num_tokens,)](
+        q,
+        scale,
+        attention_output,
+        gate,
+        q.stride(0),
+        attention_output.stride(0),
+        gate_stride_token,
+        gate_stride_head,
+        hidden_size=hidden_size,
+        head_dim=head_dim,
+        BLOCK=block,
+        MIN_SCALE=FP8_MIN_SCALE,
+        num_warps=max(4, min(32, block // 256)),
+        **pdl_kwargs,
+    )
+    return q, scale
+
+
+@fused_sigmoid_mul_fp8_per_token.register_fake
+def _(attention_output: torch.Tensor, gate: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor]:
+    return (
+        torch.empty_like(attention_output, dtype=torch.float8_e4m3fn),
+        attention_output.new_empty((attention_output.shape[0], 1), dtype=torch.float32),
+    )
 
 
 @torch.library.custom_op(

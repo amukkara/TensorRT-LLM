@@ -24,12 +24,15 @@ from tensorrt_llm.functional import RotaryScalingType
 from tensorrt_llm.mapping import Mapping
 
 from ..model_config import ModelConfig
+from ..modules.linear import FP8RowwiseLinearMethod
 from ..modules.multi_stream_utils import maybe_execute_in_parallel
 from ..modules.rms_norm import RMSNorm
+from ..utils import Fp8PerTokenQuantizedTensor
 from .attention import Attention
 from .backends.interface import PositionalEmbeddingParams
 from .kernels.fused_qk_norm_rope_gate import (fused_qkv_gemma_rmsnorm_rope_gate,
                                               fused_sigmoid_mul_fp8,
+                                              fused_sigmoid_mul_fp8_per_token,
                                               fused_sigmoid_mul_inplace)
 
 _QKV_ROPE_TILING_ENABLED = os.environ.get("TRTLLM_ENABLE_QKV_ROPE_TILING",
@@ -190,6 +193,8 @@ class QKNormRoPEAttention(Attention):
         self.use_gemma_rms_norm = use_gemma_rms_norm
         self._fuse_qk_norm_rope_gate = False
         self.fp8_output_gate = fp8_output_gate
+        # LoRA adapters on o_proj read its BF16 input.
+        self._lora_enabled = config.lora_config is not None
 
         # If fuse_qk_norm_rope is true, do not apply fused RoPE in attention OP, and self.rotary_emb
         # will be skipped in the overridden apply_rope. rope_fusion=None lets
@@ -360,6 +365,9 @@ class QKNormRoPEAttention(Attention):
             fp8_scale = self._output_gate_fp8_scale(attention_output)
             if fp8_scale is not None:
                 return fused_sigmoid_mul_fp8(attention_output, gate, fp8_scale)
+            if self._output_gate_fp8_per_token(attention_output):
+                return Fp8PerTokenQuantizedTensor(
+                    *fused_sigmoid_mul_fp8_per_token(attention_output, gate))
             fused_sigmoid_mul_inplace(attention_output, gate)
             return attention_output
         return super().apply_output_gate(attention_output, gate)
@@ -367,6 +375,18 @@ class QKNormRoPEAttention(Attention):
     # With fp8_output_gate, calls of at least this many rows (prefill-sized) have the gate kernel write o_proj's
     # E4M3 input where o_proj takes one (Linear.static_fp8_input_scale); smaller calls keep the BF16 gate.
     _OUTPUT_GATE_FP8_MIN_TOKENS = 1024
+
+    def _output_gate_fp8_per_token(self,
+                                   attention_output: torch.Tensor) -> bool:
+        """Whether the gate kernel writes o_proj's input quantized per token: o_proj is FP8 rowwise and reads
+        the gated rows directly (no LoRA, Helix all-gather or sparse-attention output projection)."""
+        o_proj = self.o_proj
+        return (type(o_proj.quant_method) is FP8RowwiseLinearMethod
+                and not FP8RowwiseLinearMethod.use_tunable_quantize
+                and attention_output.dtype in (torch.bfloat16, torch.float16)
+                and attention_output.shape[0] > 0 and not self._lora_enabled
+                and not self.mapping.has_cp_helix()
+                and self.sparse_attn_hooks is None)
 
     def _output_gate_fp8_scale(
             self, attention_output: torch.Tensor) -> Optional[torch.Tensor]:
