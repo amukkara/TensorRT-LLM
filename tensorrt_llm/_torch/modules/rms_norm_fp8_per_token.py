@@ -12,7 +12,8 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""(Add +) or gated RMSNorm fused with dynamic per-token FP8 quantization.
+"""(Add +) or gated RMSNorm fused with dynamic per-token FP8 quantization, and a MoE block's
+shared-expert gate fused into the add + RMSNorm (with or without that quantization).
 
 The quantization matches ``vectorized_per_token_fp8_quant`` on the normed output.
 """
@@ -50,15 +51,26 @@ def _add_rms_norm_fp8_per_token_kernel(
     stride_q,
     N,
     eps,
+    SH,
+    GL,
+    stride_sh,
     BLOCK_N: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
     WEIGHT_IS_DELTA: tl.constexpr,
     MIN_SCALE: tl.constexpr,
+    HAS_GATE: tl.constexpr = False,
+    QUANT: tl.constexpr = True,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
     mask = cols < N
     x = tl.load(X + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+    if HAS_GATE:
+        # x + sigmoid(gate logit) * shared, rounded to the activation dtype as a separate
+        # fused_sigmoid_gate_mul_add would store it.
+        g = tl.sigmoid(tl.load(GL + row).to(tl.float32))
+        sh = tl.load(SH + row * stride_sh + cols, mask=mask, other=0.0).to(tl.float32)
+        x = (x + g * sh).to(X.dtype.element_ty).to(tl.float32)
     if HAS_RESIDUAL:
         x += tl.load(R + row * stride_r + cols, mask=mask, other=0.0).to(tl.float32)
         tl.store(R + row * stride_r + cols, x.to(R.dtype.element_ty), mask=mask)
@@ -68,9 +80,10 @@ def _add_rms_norm_fp8_per_token_kernel(
         w += 1.0
     y = (x * rstd * w).to(Y.dtype.element_ty)
     tl.store(Y + row * stride_y + cols, y, mask=mask)
-    q, scale = _quantize_fp8_per_token(tl.where(mask, y.to(tl.float32), 0.0), MIN_SCALE)
-    tl.store(Q + row * stride_q + cols, q.to(Q.dtype.element_ty), mask=mask)
-    tl.store(S + row, scale)
+    if QUANT:
+        q, scale = _quantize_fp8_per_token(tl.where(mask, y.to(tl.float32), 0.0), MIN_SCALE)
+        tl.store(Q + row * stride_q + cols, q.to(Q.dtype.element_ty), mask=mask)
+        tl.store(S + row, scale)
 
 
 @torch.library.custom_op("trtllm::add_rms_norm_fp8_per_token", mutates_args=("residual",))
@@ -107,6 +120,9 @@ def add_rms_norm_fp8_per_token(
             q.stride(0),
             N,
             eps,
+            x,
+            x,
+            0,
             BLOCK_N=block_n,
             HAS_RESIDUAL=residual is not None,
             WEIGHT_IS_DELTA=weight_is_delta,
@@ -125,6 +141,102 @@ def _(x, residual, weight, eps, weight_is_delta):
         torch.empty_like(x, dtype=torch.float8_e4m3fn),
         x.new_empty((x.shape[0], 1), dtype=torch.float32),
     )
+
+
+def _launch_gate_add_rms_norm(
+    x, shared, gate_logits, residual, weight, eps, weight_is_delta, y, q, scale
+):
+    M, N = x.shape
+    assert x.stride(-1) == 1 and residual.stride(-1) == 1 and shared.stride(-1) == 1
+    assert shared.shape == x.shape and gate_logits.numel() == M
+    if M == 0:
+        return
+    gate_flat = gate_logits.reshape(M)
+    if gate_flat.stride(0) != 1:
+        gate_flat = gate_flat.contiguous()
+    quant = q is not None
+    with torch.cuda.device(x.device.index):
+        _add_rms_norm_fp8_per_token_kernel[(M,)](
+            x,
+            residual,
+            weight,
+            y,
+            q if quant else y,
+            scale if quant else y,
+            x.stride(0),
+            residual.stride(0),
+            y.stride(0),
+            q.stride(0) if quant else 0,
+            N,
+            eps,
+            shared,
+            gate_flat,
+            shared.stride(0),
+            BLOCK_N=triton.next_power_of_2(N),
+            HAS_RESIDUAL=True,
+            WEIGHT_IS_DELTA=weight_is_delta,
+            MIN_SCALE=FP8_MIN_SCALE,
+            HAS_GATE=True,
+            QUANT=quant,
+            num_warps=16 if M <= 2048 else 4,
+        )
+
+
+@torch.library.custom_op("trtllm::gate_add_rms_norm_fp8_per_token", mutates_args=("residual",))
+def gate_add_rms_norm_fp8_per_token(
+    x: torch.Tensor,
+    shared: torch.Tensor,
+    gate_logits: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    weight_is_delta: bool,
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """``add_rms_norm_fp8_per_token`` of ``x + sigmoid(gate_logits) * shared``: a MoE block's routed
+    output, its shared expert's output and per-token gate logits, then the residual add, RMSNorm and
+    per-token FP8 quantization, bit for bit the separate gate kernel followed by that op.
+    """
+    y = torch.empty_like(x)
+    q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
+    scale = torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device)
+    _launch_gate_add_rms_norm(
+        x, shared, gate_logits, residual, weight, eps, weight_is_delta, y, q, scale
+    )
+    return y, q, scale
+
+
+@gate_add_rms_norm_fp8_per_token.register_fake
+def _(x, shared, gate_logits, residual, weight, eps, weight_is_delta):
+    del shared, gate_logits, residual, weight, eps, weight_is_delta
+    return (
+        torch.empty_like(x),
+        torch.empty_like(x, dtype=torch.float8_e4m3fn),
+        x.new_empty((x.shape[0], 1), dtype=torch.float32),
+    )
+
+
+@torch.library.custom_op("trtllm::gate_add_rms_norm", mutates_args=("residual",))
+def gate_add_rms_norm(
+    x: torch.Tensor,
+    shared: torch.Tensor,
+    gate_logits: torch.Tensor,
+    residual: torch.Tensor,
+    weight: torch.Tensor,
+    eps: float,
+    weight_is_delta: bool,
+) -> torch.Tensor:
+    """``gate_add_rms_norm_fp8_per_token`` without the quantization: returns the normed output."""
+    y = torch.empty_like(x)
+    _launch_gate_add_rms_norm(
+        x, shared, gate_logits, residual, weight, eps, weight_is_delta, y, None, None
+    )
+    return y
+
+
+@gate_add_rms_norm.register_fake
+def _(x, shared, gate_logits, residual, weight, eps, weight_is_delta):
+    del shared, gate_logits, residual, weight, eps, weight_is_delta
+    return torch.empty_like(x)
 
 
 @triton.jit

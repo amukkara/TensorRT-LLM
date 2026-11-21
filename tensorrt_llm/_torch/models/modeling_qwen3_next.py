@@ -73,6 +73,8 @@ from ..modules.mamba.gdn_mixer import Qwen3NextGatedDeltaNet
 from ..modules.multi_stream_utils import (do_multi_stream,
                                           maybe_execute_in_parallel)
 from ..modules.rms_norm import Fp8NormOutput, RMSNorm
+from ..modules.rms_norm_fp8_per_token import (gate_add_rms_norm,
+                                              gate_add_rms_norm_fp8_per_token)
 from ..moe.fused_moe import (BaseMoeRoutingMethod, ConfigurableMoE,
                              MoEWeightLoadingMode, RenormalizeMoeRoutingMethod,
                              RenormalizeNaiveMoeRoutingMethod,
@@ -89,7 +91,7 @@ from ..recurrent_state_spec import (RecurrentStateSpec,
 from ..speculative import SpecMetadata
 from ..speculative.kept_rows import DraftKeptRows, gather_rows2
 from ..utils import (AuxStreamType, EventType, Fp4QuantizedTensor,
-                     create_lm_head_tp_mapping)
+                     Fp8PerTokenQuantizedTensor, create_lm_head_tp_mapping)
 from .modeling_qwen3 import Qwen3Attention
 from .modeling_speculative import SpecDecOneEngineForCausalLM
 from .modeling_utils import (DecoderModel, EagerFusionConfig,
@@ -508,6 +510,26 @@ def _post_moe_norm_fold(layer: nn.Module,
                                          layer.next_layer_input_scale,
                                          write_y=write_y)
     return (_Fp8HiddenStates(norm_out, fp8) if write_y else fp8), residual
+
+
+def _post_moe_gate_norm_fold(layer: nn.Module,
+                             mlp_output: "_DeferredSharedExpertFinalize",
+                             residual: torch.Tensor):
+    """Without a MoE-output all-reduce: the shared-expert gate, residual add and
+    ``next_layer_layernorm`` in one launch, with that norm's per-token FP8 quantization where it
+    has one (``fp8_per_token_out``); returns what that norm returns."""
+    norm = layer.next_layer_layernorm
+    routed = mlp_output.routed_output
+    if routed.shape[0] == 0:
+        hidden_states = fused_sigmoid_gate_mul_add(
+            routed, mlp_output.shared_gate_logits, mlp_output.shared_output)
+        return norm(hidden_states, residual)
+    args = (routed, mlp_output.shared_output, mlp_output.shared_gate_logits,
+            residual, norm.weight, norm.variance_epsilon, norm.use_gemma)
+    if norm.fp8_per_token_out:
+        normed, fp8, scale = gate_add_rms_norm_fp8_per_token(*args)
+        return Fp8PerTokenQuantizedTensor(fp8, scale, normed), residual
+    return gate_add_rms_norm(*args), residual
 
 
 def _experts_excluded_from_quant(model_config: ModelConfig[Qwen3NextConfig],
@@ -1408,6 +1430,9 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
     # Attention-DP decode kernels: the post-MoE chain runs as one launch
     # (_post_moe_norm_fold).
     post_moe_norm_fold = False
+    # The shared-expert gate and residual add run in the next layer's input
+    # norm (_post_moe_gate_norm_fold).
+    post_moe_gate_norm_fold = False
 
     def _init_common(self, model_config: ModelConfig[Qwen3NextConfig],
                      layer_idx: int, aux_stream: torch.cuda.Stream,
@@ -1553,10 +1578,11 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
         # do_finalize=False only on the fold path: _post_moe_allreduce below
         # consumes the un-finalized rows (and resets a Lamport FC2 buffer).
         # The MoE block defers its shared-expert finalize to
-        # _post_moe_norm_fold where no all-reduce follows.
+        # _post_moe_norm_fold / _post_moe_gate_norm_fold where no all-reduce
+        # follows.
         defer_shared_expert_finalize = (
-            self.post_moe_norm_fold and lora_params is None
-            and not torch.compiler.is_compiling()
+            (self.post_moe_norm_fold or self.post_moe_gate_norm_fold)
+            and lora_params is None and not torch.compiler.is_compiling()
             and not (spec_metadata is not None
                      and spec_metadata.is_layer_capture(self.layer_idx)))
         hidden_states = self.mlp(
@@ -1575,8 +1601,9 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
             hidden_states, residual = _post_moe_allreduce(
                 self, hidden_states, residual)
         elif isinstance(hidden_states, _DeferredSharedExpertFinalize):
-            hidden_states, residual = _post_moe_norm_fold(
-                self, hidden_states, residual)
+            fold = (_post_moe_gate_norm_fold
+                    if self.post_moe_gate_norm_fold else _post_moe_norm_fold)
+            hidden_states, residual = fold(self, hidden_states, residual)
         else:
             if spec_metadata and spec_metadata.is_layer_capture(self.layer_idx):
                 spec_metadata.maybe_capture_hidden_states(
@@ -2494,3 +2521,26 @@ class Qwen3NextForCausalLM(SpecDecOneEngineForCausalLM[Qwen3NextModel,
                 layer.input_layernorm.fp8_per_token_out = isinstance(
                     linear_attn.in_proj_qkvz.quant_method,
                     FP8RowwiseLinearMethod)
+        # Likewise in the input norm of an attention layer whose qkv_proj is
+        # FP8 rowwise (not with LoRA, whose adapters read the BF16 input).
+        if self.model_config.lora_config is None:
+            for layer in self.model.layers[:self.config.num_hidden_layers]:
+                self_attn = getattr(layer, "self_attn", None)
+                if self_attn is not None:
+                    layer.input_layernorm.fp8_per_token_out = isinstance(
+                        self_attn.qkv_proj.quant_method, FP8RowwiseLinearMethod)
+        # Fold the shared-expert gate and residual add into the next layer's
+        # input norm where no MoE-output all-reduce or other post-MoE fold runs.
+        mapping = self.model_config.mapping
+        for layer in self.model.layers[:self.config.num_hidden_layers]:
+            norm = getattr(layer, "next_layer_layernorm", None)
+            mlp = getattr(layer, "mlp", None)
+            layer.post_moe_gate_norm_fold = (
+                self.config.torch_dtype in (torch.bfloat16, torch.float16)
+                and isinstance(norm, RMSNorm) and not norm.use_cuda_tile
+                and not norm.is_nvfp4 and norm.fp8_scale is None
+                and not norm.return_hp_output
+                and isinstance(mlp, Qwen3NextSparseMoeBlock)
+                and mlp.has_shared_expert and not layer.post_moe_norm_fold
+                and not layer.fusion_config.POST_MOE_FUSION
+                and (mapping.tp_size == 1 or mapping.enable_attention_dp))
