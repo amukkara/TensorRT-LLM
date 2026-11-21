@@ -30,6 +30,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.mapping import Mapping
 
 from ..attention.backends import AttentionMetadata
+from ..flashinfer_utils import IS_FLASHINFER_AVAILABLE
 from ..modules.logits_processor import LogitsProcessor
 from ..pyexecutor.kv_cache.kv_cache_manager_v2 import KVCacheManagerV2, Role
 from ..pyexecutor.kv_cache.mamba_cache_manager import MambaHybridCacheManager
@@ -57,6 +58,30 @@ _PAGED_ATTENTION_BACKENDS = ("TRTLLM", "FA4")
 
 if TYPE_CHECKING:
     from ...llmapi.llm_args import DFlashDecodingConfig
+
+
+def vocab_top_k(logits: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
+    """``torch.topk(logits, k, dim=-1)`` over a vocabulary-wide last dimension.
+
+    On CUDA this runs FlashInfer's top-k, which reads each row in a few radix passes instead of
+    ``torch.topk``'s sort-based selection. Its values come back sorted in descending order and equal
+    values rank the lower index first, so the result is one ``torch.topk`` may return.
+    """
+    if (
+        IS_FLASHINFER_AVAILABLE
+        and logits.is_cuda
+        and logits.dtype in (torch.float32, torch.float16, torch.bfloat16)
+        and logits.dim() >= 2
+        and logits.stride(-1) == 1
+        and logits.numel() > 0
+    ):
+        from flashinfer.topk import TopKTieBreak, top_k
+
+        rows = logits.reshape(-1, logits.shape[-1])
+        values, ids = top_k(rows, k, sorted=True, deterministic=True, tie_break=TopKTieBreak.SMALL)
+        out_shape = (*logits.shape[:-1], k)
+        return values.view(out_shape), ids.view(out_shape)
+    return torch.topk(logits, k, dim=-1)
 
 
 def dflash_context_dtype(draft_model: nn.Module) -> torch.dtype:
@@ -2775,7 +2800,7 @@ class DFlashWorker(SpecWorkerBase):
         """
         shard = gen_logits.shape[-1]
         if shard == full_vocab:
-            unary_logits, candidate_ids = torch.topk(gen_logits, top_k, dim=-1)
+            unary_logits, candidate_ids = vocab_top_k(gen_logits, top_k)
             return candidate_ids, unary_logits, gen_logits
 
         mapping = self.mapping
@@ -2792,7 +2817,7 @@ class DFlashWorker(SpecWorkerBase):
 
         from ..distributed.ops import allgather
 
-        local_values, local_ids = torch.topk(gen_logits, top_k, dim=-1)
+        local_values, local_ids = vocab_top_k(gen_logits, top_k)
         local_ids = local_ids + mapping.tp_rank * shard
         # Interleaved (id, value) pairs, matching _get_local_max_and_combined.
         combined = torch.stack([local_ids.float(), local_values.float()], dim=-1).flatten(-2)
