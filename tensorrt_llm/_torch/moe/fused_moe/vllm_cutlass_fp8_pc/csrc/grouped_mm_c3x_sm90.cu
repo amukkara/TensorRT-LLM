@@ -69,6 +69,9 @@ namespace trtllm_vllm_moe
 // configuration use swap_ab. Must agree between get_moe_mm_data and moe_mm.
 constexpr int kSwapAbThreshold = 64;
 constexpr int kThreadsPerExpert = 512;
+// Rows (token-expert pairs) and K from which the grouped GEMM takes sm90_fp8_config_large_m.
+constexpr uint32_t kLargeMRows = 32768;
+constexpr uint32_t kLargeMMinK = 1024;
 
 using ProblemShape = cutlass::gemm::GroupProblemShape<cute::Shape<int, int, int>>;
 using OperatorClass = cutlass::arch::OpClassTensorOp;
@@ -251,6 +254,19 @@ struct sm90_fp8_config_M64
         KernelSchedule, EpilogueSchedule, true>;
 };
 
+// Large prefill batches with a deep K: a 128 x 256 cooperative tile, which keeps more of the mainloop in flight per
+// output tile than the default 64 x 256 pingpong once most experts fill several M tiles.
+template <typename InType, typename OutType, template <typename, typename, typename> typename Epilogue>
+struct sm90_fp8_config_large_m
+{
+    using KernelSchedule = cutlass::gemm::KernelPtrArrayTmaWarpSpecializedCooperativeFP8FastAccum;
+    using EpilogueSchedule = cutlass::epilogue::PtrArrayTmaWarpSpecializedCooperative;
+    using TileShape = cute::Shape<cute::_128, cute::_256, cute::_128>;
+    using ClusterShape = cute::Shape<cute::_1, cute::_1, cute::_1>;
+    using Cutlass3xGemm = cutlass_3x_group_gemm<InType, OutType, cutlass::arch::Sm90, Epilogue, TileShape, ClusterShape,
+        KernelSchedule, EpilogueSchedule>;
+};
+
 template <typename InType, typename OutType, template <typename, typename, typename> typename Epilogue>
 struct sm90_fp8_config_K8192
 {
@@ -287,6 +303,7 @@ void run_cutlass_moe_mm_sm90(at::Tensor& out_tensors, at::Tensor const& a_tensor
     using GemmM64 = typename sm90_fp8_config_M64<InType, OutType, vllm::c3x::ScaledEpilogueArray>::Cutlass3xGemm;
     using GemmDefault =
         typename sm90_fp8_config_default<InType, OutType, vllm::c3x::ScaledEpilogueArray>::Cutlass3xGemm;
+    using GemmLargeM = typename sm90_fp8_config_large_m<InType, OutType, vllm::c3x::ScaledEpilogueArray>::Cutlass3xGemm;
 
     uint32_t const m = a_tensors.size(0);
     uint32_t const n = out_tensors.size(1);
@@ -300,6 +317,11 @@ void run_cutlass_moe_mm_sm90(at::Tensor& out_tensors, at::Tensor const& a_tensor
     else if (m <= kSwapAbThreshold)
     {
         cutlass_group_gemm_caller<GemmM64>(out_tensors, a_tensors, b_tensors, a_scales, b_scales, expert_offsets,
+            problem_sizes, a_strides, b_strides, c_strides, per_act_token, per_out_ch);
+    }
+    else if (m >= kLargeMRows && k >= kLargeMMinK && n < 8192)
+    {
+        cutlass_group_gemm_caller<GemmLargeM>(out_tensors, a_tensors, b_tensors, a_scales, b_scales, expert_offsets,
             problem_sizes, a_strides, b_strides, c_strides, per_act_token, per_out_ch);
     }
     else if (n >= 8192)
