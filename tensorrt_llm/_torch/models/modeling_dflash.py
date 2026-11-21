@@ -28,6 +28,7 @@ from ..pyexecutor.config_utils import (
     dspark_layer_window_size,
     get_layer_attention_window,
 )
+from ..speculative.dflash2_block_conv import dflash2_grouped_conv_fused
 from ..speculative.dflash_attention import (
     DFLASH_FOLDED_DECODE_LOWERING,
     DFlashTrtllmGenOps,
@@ -401,9 +402,19 @@ class DFlash2BlockConv(nn.Module):
     def _convolve(
         self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int, block_size: int
     ) -> torch.Tensor:
-        return dflash2_grouped_conv(
-            hidden_states, delta, self.base_kernel[side], block_size, self.group_size
-        )
+        base_kernel = self.base_kernel[side]
+        if (
+            hidden_states.is_cuda
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and delta.dtype == base_kernel.dtype == hidden_states.dtype
+            and hidden_states.stride(-1) == 1
+            and delta.stride(-1) == 1
+            and base_kernel.stride(-1) == 1
+        ):
+            return dflash2_grouped_conv_fused(
+                hidden_states, delta, base_kernel, block_size, self.group_size
+            )
+        return dflash2_grouped_conv(hidden_states, delta, base_kernel, block_size, self.group_size)
 
     def prepare(
         self, hidden_states: torch.Tensor, block_size: int
