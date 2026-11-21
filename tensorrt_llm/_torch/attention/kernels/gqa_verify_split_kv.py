@@ -37,6 +37,9 @@ import torch
 import triton
 import triton.language as tl
 
+from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
+from tensorrt_llm._torch.modules.fla.op import gdc_wait_with_memory_clobber
+
 LOG2E = 1.4426950408889634
 
 MAX_SPLITS = 16
@@ -69,7 +72,11 @@ def _append_kv_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_KV_HEADS: tl.constexpr,
     TOKENS_PER_BLOCK: tl.constexpr,
+    PDL: tl.constexpr = False,
 ):
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+        gdc_wait_with_memory_clobber()
     # Program t writes token t = row * Q_LEN + j at position kv_len - Q_LEN + j of its row.
     t = tl.program_id(0)
     row = t // Q_LEN
@@ -116,7 +123,11 @@ def _split_attn_kernel(
     HEAD_DIM: tl.constexpr,
     TOKENS_PER_BLOCK: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    PDL: tl.constexpr = False,
 ):
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+        gdc_wait_with_memory_clobber()
     split = tl.program_id(0)
     kvh = tl.program_id(1)
     row = tl.program_id(2)
@@ -189,7 +200,11 @@ def _merge_kernel(
     NUM_KV_HEADS: tl.constexpr,
     HEAD_DIM: tl.constexpr,
     BLOCK_M: tl.constexpr,
+    PDL: tl.constexpr = False,
 ):
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+        gdc_wait_with_memory_clobber()
     # One program per (KV head, request, BLOCK_M of its Q_LEN * GROUP output rows).
     kvh = tl.program_id(0)
     row = tl.program_id(1)
@@ -217,6 +232,15 @@ def _merge_kernel(
 @functools.lru_cache(maxsize=8)
 def _num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
+
+
+@functools.lru_cache(maxsize=8)
+def _sm90_or_newer(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index)[0] >= 9
+
+
+def _use_pdl(device_index: int) -> bool:
+    return get_env_enable_pdl() and _sm90_or_newer(device_index)
 
 
 def num_splits(rows: int, num_kv_heads: int, device: torch.device) -> int:
@@ -272,6 +296,9 @@ def gqa_verify_attention(
     """
     head_dim = pool.shape[-1]
     tokens_per_block = pool.shape[3]
+    # Programmatic dependent launch: each kernel lets the next one launch at its entry and waits for
+    # the previous one before it touches memory.
+    pdl = {"PDL": True, "launch_pdl": True} if _use_pdl(qkv.device.index or 0) else {}
     rows = qkv.shape[0] // q_len
     group = num_heads // num_kv_heads
     pool_strides = (pool.stride(0), pool.stride(1), pool.stride(2), pool.stride(3))
@@ -280,6 +307,7 @@ def gqa_verify_attention(
         K_COL=num_heads * head_dim, V_COL=(num_heads + num_kv_heads) * head_dim,
         OFFSET_DIV=offset_div, Q_LEN=q_len, NUM_KV_HEADS=num_kv_heads, HEAD_DIM=head_dim,
         BLOCK_KV_HEADS=triton.next_power_of_2(num_kv_heads), TOKENS_PER_BLOCK=tokens_per_block,
+        **pdl,
     )  # fmt: skip
     o_part, lse_part = workspace
     _split_attn_kernel[(splits, num_kv_heads, rows)](
@@ -287,11 +315,11 @@ def gqa_verify_attention(
         o_part, lse_part, sm_scale * LOG2E,
         splits, OFFSET_DIV=offset_div, Q_LEN=q_len, GROUP=group, NUM_KV_HEADS=num_kv_heads,
         HEAD_DIM=head_dim, TOKENS_PER_BLOCK=tokens_per_block, BLOCK_N=BLOCK_N,
-        num_warps=NUM_WARPS, num_stages=NUM_STAGES,
+        num_warps=NUM_WARPS, num_stages=NUM_STAGES, **pdl,
     )  # fmt: skip
     merge_block_m = min(q_len * group, MERGE_BLOCK_M)
     _merge_kernel[(num_kv_heads, rows, q_len * group // merge_block_m)](
         o_part, lse_part, out, out.stride(0), splits,
         Q_LEN=q_len, GROUP=group, NUM_KV_HEADS=num_kv_heads, HEAD_DIM=head_dim,
-        BLOCK_M=merge_block_m, num_warps=MERGE_NUM_WARPS,
+        BLOCK_M=merge_block_m, num_warps=MERGE_NUM_WARPS, **pdl,
     )  # fmt: skip

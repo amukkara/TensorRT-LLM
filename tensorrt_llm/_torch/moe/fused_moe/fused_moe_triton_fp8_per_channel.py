@@ -31,6 +31,8 @@ import torch
 import triton
 import triton.language as tl
 
+from ...flashinfer_utils import get_env_enable_pdl
+from ...modules.fla.op import gdc_wait_with_memory_clobber
 from .fused_moe_triton_fp8_block_scale import (
     _FP8_E4M3_MAX,
     _SMALL_ALIGN_MAX_PAIRS,
@@ -89,6 +91,15 @@ def select_tile(num_pairs: int) -> Fp8PerChannelMoeTiles:
     return _DEFAULT_TILES[-1][1]
 
 
+def _pdl_kwargs(device: torch.device) -> dict:
+    """Launch arguments for programmatic dependent launch on SM90+: each kernel of the chain
+    (align + quantization, FC1, SwiGLU, FC2, top-k sum) lets the next one launch at its entry, and
+    waits for the previous one before it touches memory."""
+    if get_env_enable_pdl() and torch.cuda.get_device_capability(device)[0] >= 9:
+        return {"PDL": True, "launch_pdl": True}
+    return {}
+
+
 @triton.jit
 def _per_token_quant_fp8_kernel(
     x_ptr,
@@ -123,12 +134,16 @@ def _swiglu_per_token_quant_fp8_kernel(
     CLAMP_AFTER_SILU: tl.constexpr,
     BLOCK_I: tl.constexpr,
     FP8_MAX: tl.constexpr,
+    PDL: tl.constexpr = False,
 ):
     """SwiGLU over one (up | gate) FC1 row, then FP8 quantization with one scale per row.
 
     Same SiLU, clamp and BF16 rounding as the block-scale path's
     ``_swiglu_quant_fp8_kernel``; only the quantization group is the whole row.
     """
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+        gdc_wait_with_memory_clobber()
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_I)
     mask = offs < INTER
@@ -170,6 +185,7 @@ def _align_quant_kernel(
     FILL_BLOCK: tl.constexpr,
     BLOCK_K: tl.constexpr,
     FP8_MAX: tl.constexpr,
+    PDL: tl.constexpr = False,
 ):
     """Program 0 sorts the (token, expert) pairs into ``BLOCK_SIZE``-row expert blocks
     (``moe_align_block_size``); program ``1 + t`` quantizes token row ``t`` to FP8 with one scale
@@ -180,6 +196,9 @@ def _align_quant_kernel(
     expert may land in any order within its blocks: every GEMM row is computed on its own and
     written to its pair's row, so the order does not change any output.
     """
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+        gdc_wait_with_memory_clobber()
     pid = tl.program_id(0)
     if pid > 0:
         row = (pid - 1).to(tl.int64)
@@ -246,6 +265,7 @@ def _fused_moe_fp8_per_channel_kernel(
     top_k: tl.constexpr,
     EVEN_K: tl.constexpr,
     SWAP_AB: tl.constexpr,
+    PDL: tl.constexpr = False,
 ):
     """C[r, n] = (sum_k A_fp8[r // top_k, k] * B_fp8[e(r), n, k]) * a_scale[r // top_k] * b_scale[e(r), n].
 
@@ -261,6 +281,9 @@ def _fused_moe_fp8_per_channel_kernel(
     group_size_m = min(num_pid_m - first_pid_m, GROUP_SIZE_M)
     pid_m = first_pid_m + ((pid % num_pid_in_group) % group_size_m)
     pid_n = (pid % num_pid_in_group) // group_size_m
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+        gdc_wait_with_memory_clobber()
 
     if pid_m * BLOCK_SIZE_M >= tl.load(num_tokens_post_padded_ptr):
         return
@@ -342,6 +365,7 @@ def _invoke_gemm(
     num_valid_tokens: int,
     top_k: int,
     tile: Fp8PerChannelMoeTile,
+    pdl: dict,
 ) -> None:
     """b: (E, N, K) FP8, b_scale: (E, N) FP32, c: (num_valid_tokens, N)."""
     N, K = b.shape[1], b.shape[2]
@@ -378,6 +402,7 @@ def _invoke_gemm(
         SWAP_AB=tile.swap_ab,
         num_warps=tile.num_warps,
         num_stages=tile.num_stages,
+        **pdl,
     )
 
 
@@ -442,6 +467,7 @@ def _align_and_quant(
         BLOCK_K=triton.next_power_of_2(hidden),
         FP8_MAX=_FP8_E4M3_MAX,
         num_warps=8,
+        **_pdl_kwargs(device),
     )
     return sorted_token_ids, expert_ids, num_post_pad, x_q, x_scales
 
@@ -483,6 +509,7 @@ def run_triton_fp8_per_channel_moe(
     device = x.device
     tiles = select_tile(num_pairs)
     assert tiles.fc1.block_m == tiles.fc2.block_m
+    pdl = _pdl_kwargs(device)
 
     sorted_token_ids, expert_ids, num_tokens_post_padded, x_q, x_scales = _align_and_quant(
         token_selected_experts, x.contiguous(), tiles.fc1.block_m, num_experts
@@ -500,6 +527,7 @@ def run_triton_fp8_per_channel_moe(
         num_pairs,
         top_k,
         tiles.fc1,
+        pdl,
     )
 
     act_q = torch.empty((num_pairs, intermediate), dtype=torch.float8_e4m3fn, device=device)
@@ -519,6 +547,7 @@ def run_triton_fp8_per_channel_moe(
             BLOCK_I=block_i,
             FP8_MAX=_FP8_E4M3_MAX,
             num_warps=4,
+            **pdl,
         )
 
     ic2 = torch.empty((num_pairs, hidden), dtype=torch.bfloat16, device=device)
@@ -534,12 +563,19 @@ def run_triton_fp8_per_channel_moe(
         num_pairs,
         1,
         tiles.fc2,
+        pdl,
     )
     output = torch.empty((num_tokens, hidden), dtype=output_dtype or torch.bfloat16, device=device)
     if num_tokens > 0:
         block_h = 1024
         _moe_topk_sum_kernel[(num_tokens, triton.cdiv(hidden, block_h))](
-            ic2, token_final_scales.contiguous(), output, hidden, TOP_K=top_k, BLOCK_H=block_h
+            ic2,
+            token_final_scales.contiguous(),
+            output,
+            hidden,
+            TOP_K=top_k,
+            BLOCK_H=block_h,
+            **pdl,
         )
     return output
 

@@ -10,6 +10,8 @@ import triton
 import triton.language as tl
 from triton.language.extra.cuda import libdevice
 
+from ...modules.fla.op import gdc_wait_with_memory_clobber
+
 _BLOCK_SHAPE = [128, 128]  # [group_k, group_n] for FP8 block-scale
 _BLOCK_SIZE_M = 16
 
@@ -891,12 +893,17 @@ def _moe_topk_sum_kernel(
     hidden,
     TOP_K: tl.constexpr,
     BLOCK_H: tl.constexpr,
+    PDL: tl.constexpr = False,
 ):
     """out[t, :] = sum_k weights[t, k] * in[t * TOP_K + k, :] in FP32.
 
     As in the CUTLASS MoE finalize, the routing weights scale the BF16 expert
-    outputs rather than the FC2 accumulators.
+    outputs rather than the FC2 accumulators. ``PDL``: launched with
+    programmatic dependent launch (waits for the preceding kernel first).
     """
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+        gdc_wait_with_memory_clobber()
     t = tl.program_id(0).to(tl.int64)
     offs = tl.program_id(1) * BLOCK_H + tl.arange(0, BLOCK_H)
     mask = offs < hidden
