@@ -860,7 +860,7 @@ def _verify_conv_launch(num_decodes: int, conv_dim: int) -> tuple[Optional[int],
 class Qwen3NextGatedDeltaNet(nn.Module):
     # Token-major prefill conv, shared with main's Mamba2 switch (default 1).
     _token_major_conv = os.environ.get("TRTLLM_MAMBA_TOKEN_MAJOR_CONV", "1") == "1"
-    # Context-only prefill runs gdn_prefill_conv_post (conv1d + post-conv in one pass over the token-major in_proj
+    # Prefill rows run gdn_prefill_conv_post (conv1d + post-conv in one pass over the token-major in_proj
     # output); not bitwise to the stock kernels in q / k / v (SiLU form, FP32 order of the q / k L2 norms) and alpha
     # (libdevice expf vs tl.exp), see gdn_prefill_conv.py.
     fused_prefill_conv: bool = False
@@ -884,6 +884,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         resident_ba_min_rows: int = 0,
         verify_tcgen05_min_rows: int = 0,
         fused_prefill: bool = False,
+        fused_prefill_conv: bool = False,
     ):
         """Gated DeltaNet mixer.
 
@@ -896,8 +897,10 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 of cuBLAS with its weights loaded before the PDL wait.
             verify_tcgen05_min_rows: From this many rows (0: never), a fused verify step that writes the E4M3
                 out_proj input runs the replay + gated RMSNorm on the tcgen05 kernel (gdn_verify_tcgen05).
-            fused_prefill: Run context-only prefill on the fused conv1d + post-conv kernel and the in-forward
+            fused_prefill: Run the prefill rows on the fused conv1d + post-conv kernel and the in-forward
                 snapshot split's copies on the fused copy kernels, where the layer's shapes allow it.
+            fused_prefill_conv: Run the prefill rows on the fused conv1d + post-conv kernel (implied by
+                fused_prefill), where the layer's shapes allow it.
         """
         super().__init__()
         config = model_config.pretrained_config
@@ -1096,7 +1099,9 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 self.verify_tcgen05_min_rows = verify_tcgen05_min_rows
                 self.verify_tcgen05_tokens = tokens
         self.fused_split_copies = fused_prefill
-        self.fused_prefill_conv = fused_prefill and gdn_prefill_conv_supported(
+        self.fused_prefill_conv = (
+            fused_prefill or fused_prefill_conv
+        ) and gdn_prefill_conv_supported(
             self.head_k_dim,
             self.head_v_dim,
             self.conv_kernel_size,
@@ -2030,12 +2035,12 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         packed: Optional[_PackedPostConv] = None
 
         conv_states_to_use = conv_states
-        # Context-only batches may take the fused prefill conv, which leaves mixed_qkv untouched. Not under
-        # FORCE_DETERMINISTIC: its q / k L2 norms differ from the stock kernels that prefill next to decodes.
+        # The prefill rows may take the fused prefill conv, which leaves mixed_qkv untouched. Not under
+        # FORCE_DETERMINISTIC: its q / k L2 norms differ from the stock kernels.
+        fused_conv_ok = self.fused_prefill_conv and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
         fused_conv = (
             num_decode_tokens == 0
-            and self.fused_prefill_conv
-            and os.getenv("FORCE_DETERMINISTIC", "0") != "1"
+            and fused_conv_ok
             and gdn_prefill_conv_eligible(
                 mixed_qkv,
                 self.conv1d.weight,
@@ -2067,13 +2072,39 @@ class Qwen3NextGatedDeltaNet(nn.Module):
             if has_initial_states_p is None:
                 has_initial_states_p = has_initial_states[:num_prefill]
 
-            mixed_qkv_p_t = self._prefill_conv(
-                mixed_qkv_p,
-                conv_states_to_use,
-                has_initial_states_p,
-                state_indices_p,
-                query_start_loc_p,
-            )
+            # (q, k, v, g, beta, packed) of the prefill rows from the fused conv, else None.
+            post_p = None
+            if (
+                fused_conv_ok
+                and num_prefill_tokens > 0
+                and gdn_prefill_conv_eligible(
+                    mixed_qkv_p,
+                    self.conv1d.weight,
+                    conv_states_to_use,
+                    query_start_loc_p,
+                    state_indices_p,
+                    has_initial_states_p,
+                )
+            ):
+                post_p = self._fused_prefill_conv_post(
+                    mixed_qkv_p,
+                    conv_states_to_use,
+                    query_start_loc_p,
+                    state_indices_p,
+                    has_initial_states_p,
+                    a[:num_prefill_tokens],
+                    b[:num_prefill_tokens],
+                    g_linear,
+                    beta_dtype=b.dtype if is_target_verify else torch.float32,
+                )
+            else:
+                mixed_qkv_p_t = self._prefill_conv(
+                    mixed_qkv_p,
+                    conv_states_to_use,
+                    has_initial_states_p,
+                    state_indices_p,
+                    query_start_loc_p,
+                )
 
             if is_target_verify:
                 a_d = a[num_prefill_tokens:]
@@ -2112,7 +2143,9 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                     conv_state_indices=state_indices_d,
                 )
             if is_target_verify:
-                if num_prefill_tokens > 0:
+                if post_p is not None:
+                    query_p, key_p, value_p, g_p, beta_p, _ = post_p
+                elif num_prefill_tokens > 0:
                     query_p, key_p, value_p, g_p, beta_p = fused_gdn_post_conv(
                         mixed_qkv_p_t,
                         None,
@@ -2154,9 +2187,16 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 # prefill state workspace holds prefill requests only.
                 assert num_decode_tokens == num_decodes, "mixed decode rows are one token each"
                 decode_recurrent = (mixed_qkv_d, a[num_prefill_tokens:], b[num_prefill_tokens:])
-                query, key, value, g, beta, packed = self._post_conv(
-                    mixed_qkv_p_t, None, a[:num_prefill_tokens], b[:num_prefill_tokens], g_linear
-                )
+                if post_p is not None:
+                    query, key, value, g, beta, packed = post_p
+                else:
+                    query, key, value, g, beta, packed = self._post_conv(
+                        mixed_qkv_p_t,
+                        None,
+                        a[:num_prefill_tokens],
+                        b[:num_prefill_tokens],
+                        g_linear,
+                    )
         elif fused_conv:
             query, key, value, g, beta, packed = self._fused_prefill_conv_post(
                 mixed_qkv,
@@ -2608,6 +2648,7 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         a: torch.Tensor,
         b: torch.Tensor,
         g_linear: bool,
+        beta_dtype: torch.dtype = torch.float32,
     ) -> Tuple[
         torch.Tensor,
         torch.Tensor,
@@ -2618,7 +2659,9 @@ class Qwen3NextGatedDeltaNet(nn.Module):
     ]:
         """gdn_prefill_conv_post on the scratch buffers ``_post_conv`` fills: ``(q, k, v, g, beta, packed)`` with
         ``packed`` the ``_PackedPostConv`` of the same buffers. With ``g_linear`` the kernel writes alpha = exp(g)
-        into the scratch g (what the scans and ``packed`` read) and its log-space g into a scratch nobody reads."""
+        into the scratch g (what the scans and ``packed`` read) and its log-space g into a scratch nobody reads.
+        A ``beta_dtype`` other than FP32 (the verify step's) writes beta to a new tensor, which ``packed`` does
+        not view."""
         num_tokens = mixed_qkv.shape[0]
         shape = (
             num_tokens,
@@ -2637,6 +2680,8 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         )
         q, k, v, g, beta = scratch.post_conv(*shape)
         packed = scratch.post_conv_packed(*shape)
+        if beta_dtype != torch.float32:
+            beta = torch.empty(beta.shape, dtype=beta_dtype, device=beta.device)
         gdn_prefill_conv_post(
             mixed_qkv,
             self.conv1d.weight,

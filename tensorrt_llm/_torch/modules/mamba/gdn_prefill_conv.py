@@ -528,7 +528,8 @@ def gdn_prefill_conv_post(
     docstring). mixed_qkv: [T, conv_dim] BF16 token-major (gdn_prefill_conv_eligible).
     alpha_out: optional [1, T, HV] FP32 tensor that receives exp(g), bit-identical to torch.exp(g).
     out: optional contiguous (q, k, v, g, beta) of the shapes / dtypes above that the kernel writes and that are
-    returned (e.g. views of a scratch shared by the layers of one iteration); same launches, same values."""
+    returned (e.g. views of a scratch shared by the layers of one iteration); same launches, same values. Its beta
+    may instead be in mixed_qkv's dtype, the FP32 value rounded to nearest (fused_gdn_post_conv's beta_dtype)."""
     if activation not in (None, "silu", "swish"):
         raise ValueError(f"unsupported activation {activation!r}")
     T, conv_dim = mixed_qkv.shape
@@ -561,14 +562,14 @@ def gdn_prefill_conv_post(
         shapes = (
             ((1, T, num_k_heads, D),) * 2 + ((1, T, num_v_heads, D),) + ((1, T, num_v_heads),) * 2
         )
-        dtypes = (mixed_qkv.dtype,) * 3 + (torch.float32,) * 2
-        if any(
+        dtypes = (mixed_qkv.dtype,) * 3 + (torch.float32, beta.dtype)
+        if beta.dtype not in (torch.float32, mixed_qkv.dtype) or any(
             t.shape != shape or t.dtype != dtype or not t.is_contiguous()
             for t, shape, dtype in zip(out, shapes, dtypes)
         ):
             raise ValueError(
                 "out must be contiguous (q, k, v, g, beta) of [1, T, Hk, D] x 2, [1, T, HV, D] in mixed_qkv's "
-                "dtype and [1, T, HV] FP32 x 2"
+                "dtype, [1, T, HV] FP32 and [1, T, HV] FP32 or in mixed_qkv's dtype"
             )
     if alpha_out is not None and (
         alpha_out.shape != (1, T, num_v_heads)

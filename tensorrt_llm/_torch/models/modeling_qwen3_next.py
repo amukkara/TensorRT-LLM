@@ -40,7 +40,8 @@ from tensorrt_llm._torch.moe.fused_shared_expert import \
 from tensorrt_llm._torch.pyexecutor.config_utils import \
     get_qwen3_hybrid_layer_types
 from tensorrt_llm._torch.pyexecutor.runtime_hooks import RuntimeHooks
-from tensorrt_llm._utils import is_blackwell_datacenter, is_sm_120f
+from tensorrt_llm._utils import (get_sm_version, is_blackwell_datacenter,
+                                 is_sm_120f)
 from tensorrt_llm.models.modeling_utils import QuantConfig
 
 from ...logger import logger
@@ -146,6 +147,13 @@ def _uses_prefill_kernels(model_config: ModelConfig) -> bool:
     (``Qwen3NextForCausalLM.prefill_kernels``)."""
     return bool(
         model_config.extra_attrs.get("qwen3_next_prefill_kernels", False))
+
+
+def _uses_prefill_conv(model_config: ModelConfig) -> bool:
+    """Whether the GDN prefill rows run the fused conv1d + post-conv kernel, a
+    portable Triton kernel that the model class's ``prefill_kernels`` enables
+    from SM 9.0 on."""
+    return bool(model_config.extra_attrs.get("qwen3_next_prefill_conv", False))
 
 
 def _uses_tp_decode_kernels(model_config: ModelConfig) -> bool:
@@ -1661,7 +1669,8 @@ class Qwen3NextLinearDecoderLayer(_Qwen3NextDecoderLayerBase):
             resident_ba_min_rows=resident_ba_min_rows,
             verify_tcgen05_min_rows=_verify_tcgen05_min_rows(model_config)
             if _uses_decode_kernels(model_config) else 0,
-            fused_prefill=_uses_prefill_kernels(model_config))
+            fused_prefill=_uses_prefill_kernels(model_config),
+            fused_prefill_conv=_uses_prefill_conv(model_config))
         self._init_common(model_config, layer_idx, aux_stream,
                           shared_gate_stream)
 
@@ -2390,6 +2399,8 @@ class Qwen3NextForCausalLM(SpecDecOneEngineForCausalLM[Qwen3NextModel,
         # decode kernels also only in the layouts _decode_kernels_layout names.
         if self.prefill_kernels and is_blackwell_datacenter():
             model_config.extra_attrs["qwen3_next_prefill_kernels"] = True
+        if self.prefill_kernels and get_sm_version() >= 90:
+            model_config.extra_attrs["qwen3_next_prefill_conv"] = True
         if self.decode_kernels and is_blackwell_datacenter():
             if _decode_kernels_layout(model_config):
                 model_config.extra_attrs["qwen3_next_decode_kernels"] = True
