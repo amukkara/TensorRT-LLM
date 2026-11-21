@@ -32,6 +32,8 @@
 #include <c10/cuda/CUDAGuard.h>
 #include <torch/extension.h>
 
+#include <cub/block/block_scan.cuh>
+
 #include "cutlass/bfloat16.h"
 #include "cutlass/cutlass.h"
 #include "cutlass/epilogue/collective/collective_builder.hpp"
@@ -68,7 +70,6 @@ namespace trtllm_vllm_moe
 // Token-count threshold at or below which both the problem sizes and the GEMM
 // configuration use swap_ab. Must agree between get_moe_mm_data and moe_mm.
 constexpr int kSwapAbThreshold = 64;
-constexpr int kThreadsPerExpert = 512;
 // Rows (token-expert pairs) and K from which the grouped GEMM takes sm90_fp8_config_large_m.
 constexpr uint32_t kLargeMRows = 32768;
 constexpr uint32_t kLargeMMinK = 1024;
@@ -345,78 +346,148 @@ void run_cutlass_moe_mm_sm90(at::Tensor& out_tensors, at::Tensor const& a_tensor
 // Routing data: per-expert problem sizes, expert offsets and permutations.
 // ---------------------------------------------------------------------------
 
-template <bool SWAP_AB>
-__global__ void compute_problem_sizes(int32_t const* __restrict__ topk_ids, int32_t* problem_sizes1,
-    int32_t* problem_sizes2, int32_t* atomic_buffer, int const topk_length, int const n, int const k)
+// Counting sort of the token-expert pairs by expert. Each block takes kRouteChunk consecutive pairs; a pair whose
+// id is outside [0, num_experts) goes to slot num_experts, after every expert group.
+constexpr int kRouteThreads = 256;
+constexpr int kRouteItems = 8;
+constexpr int kRouteChunk = kRouteThreads * kRouteItems;
+
+__device__ __forceinline__ int route_slot(int32_t id, int num_experts)
 {
-    int expert_id = blockIdx.x;
-    int const n1 = 2 * n;
-    int occurrences = 0;
-    for (int i = threadIdx.x; i < topk_length; i += kThreadsPerExpert)
+    return (id < 0 || id >= num_experts) ? num_experts : id;
+}
+
+// counts[slot] += pairs of the block in slot (one global atomic per block and non-empty slot).
+__global__ void count_expert_pairs(
+    int32_t const* __restrict__ topk_ids, int32_t* __restrict__ counts, int const topk_length, int const num_experts)
+{
+    extern __shared__ int32_t s_hist[];
+    for (int e = threadIdx.x; e <= num_experts; e += blockDim.x)
     {
-        occurrences += (topk_ids[i] == expert_id);
+        s_hist[e] = 0;
     }
-    atomicAdd(&atomic_buffer[expert_id], occurrences);
+    __syncthreads();
+    int64_t const first = static_cast<int64_t>(blockIdx.x) * kRouteChunk + threadIdx.x;
+#pragma unroll
+    for (int j = 0; j < kRouteItems; ++j)
+    {
+        int64_t const i = first + j * kRouteThreads;
+        if (i < topk_length)
+        {
+            atomicAdd(&s_hist[route_slot(topk_ids[i], num_experts)], 1);
+        }
+    }
+    __syncthreads();
+    for (int e = threadIdx.x; e <= num_experts; e += blockDim.x)
+    {
+        if (s_hist[e] > 0)
+        {
+            atomicAdd(&counts[e], s_hist[e]);
+        }
+    }
+}
+
+// Places each pair of the block in its slot's group: the group starts at the exclusive prefix of counts, and each
+// block reserves one range per non-empty slot from fill. Block 0 also writes expert_offsets and the problem sizes.
+template <bool SWAP_AB>
+__global__ void scatter_expert_pairs(int32_t const* __restrict__ topk_ids, int32_t const* __restrict__ counts,
+    int32_t* __restrict__ fill, int64_t* __restrict__ expert_offsets, int32_t* __restrict__ problem_sizes1,
+    int32_t* __restrict__ problem_sizes2, int32_t* __restrict__ input_permutation,
+    int32_t* __restrict__ output_permutation, int const topk_length, int const topk, int const num_experts, int const n,
+    int const k)
+{
+    using BlockScan = cub::BlockScan<int32_t, kRouteThreads>;
+    __shared__ typename BlockScan::TempStorage scan_storage;
+    extern __shared__ int32_t smem[];
+    int const slots = num_experts + 1;
+    int32_t* s_off = smem;
+    int32_t* s_hist = s_off + slots;
+    int32_t* s_base = s_hist + slots;
+
+    // Exclusive prefix of counts over the slots, each thread owning a run of consecutive slots.
+    int const per_thread = (slots + kRouteThreads - 1) / kRouteThreads;
+    int const lo = min(static_cast<int>(threadIdx.x) * per_thread, slots);
+    int const hi = min(lo + per_thread, slots);
+    int32_t run = 0;
+    for (int e = lo; e < hi; ++e)
+    {
+        run += counts[e];
+    }
+    int32_t prefix;
+    BlockScan(scan_storage).ExclusiveSum(run, prefix);
+    for (int e = lo; e < hi; ++e)
+    {
+        s_off[e] = prefix;
+        prefix += counts[e];
+        s_hist[e] = 0;
+    }
     __syncthreads();
 
-    if (threadIdx.x == 0)
+    if (blockIdx.x == 0)
     {
-        int final_occurrences = atomic_buffer[expert_id];
-        if constexpr (!SWAP_AB)
+        int const n1 = 2 * n;
+        for (int e = threadIdx.x; e < slots; e += blockDim.x)
         {
-            problem_sizes1[expert_id * 3] = final_occurrences;
-            problem_sizes1[expert_id * 3 + 1] = n1;
-            problem_sizes1[expert_id * 3 + 2] = k;
-            problem_sizes2[expert_id * 3] = final_occurrences;
-            problem_sizes2[expert_id * 3 + 1] = k;
-            problem_sizes2[expert_id * 3 + 2] = n;
-        }
-        else
-        {
-            problem_sizes1[expert_id * 3] = n1;
-            problem_sizes1[expert_id * 3 + 1] = final_occurrences;
-            problem_sizes1[expert_id * 3 + 2] = k;
-            problem_sizes2[expert_id * 3] = k;
-            problem_sizes2[expert_id * 3 + 1] = final_occurrences;
-            problem_sizes2[expert_id * 3 + 2] = n;
+            expert_offsets[e] = s_off[e];
+            if (e == num_experts)
+            {
+                continue;
+            }
+            int32_t const rows = counts[e];
+            int32_t* p1 = problem_sizes1 + e * 3;
+            int32_t* p2 = problem_sizes2 + e * 3;
+            if constexpr (!SWAP_AB)
+            {
+                p1[0] = rows;
+                p1[1] = n1;
+                p1[2] = k;
+                p2[0] = rows;
+                p2[1] = k;
+                p2[2] = n;
+            }
+            else
+            {
+                p1[0] = n1;
+                p1[1] = rows;
+                p1[2] = k;
+                p2[0] = k;
+                p2[1] = rows;
+                p2[2] = n;
+            }
         }
     }
-}
 
-__global__ void compute_expert_offsets(int32_t const* __restrict__ problem_sizes1, int64_t* expert_offsets,
-    int32_t* atomic_buffer, int const num_experts, bool const swap_ab)
-{
-    int32_t tot_offset = 0;
-    expert_offsets[0] = 0;
-    for (int i = 0; i < num_experts; ++i)
+    int64_t const first = static_cast<int64_t>(blockIdx.x) * kRouteChunk + threadIdx.x;
+    int slot[kRouteItems];
+    int rank[kRouteItems];
+#pragma unroll
+    for (int j = 0; j < kRouteItems; ++j)
     {
-        atomic_buffer[i] = tot_offset;
-        tot_offset += swap_ab ? problem_sizes1[i * 3 + 1] : problem_sizes1[i * 3];
-        expert_offsets[i + 1] = tot_offset;
+        int64_t const i = first + j * kRouteThreads;
+        slot[j] = i < topk_length ? route_slot(topk_ids[i], num_experts) : -1;
+        rank[j] = slot[j] >= 0 ? atomicAdd(&s_hist[slot[j]], 1) : 0;
     }
-    atomic_buffer[num_experts] = tot_offset;
-}
-
-__global__ void compute_arg_sorts(int32_t const* __restrict__ topk_ids, int32_t* input_permutation,
-    int32_t* output_permutation, int32_t* atomic_buffer, int const topk_length, int const topk)
-{
-    int const blk_expert_id = blockIdx.x;
-    int const num_experts = gridDim.x;
-    for (int i = threadIdx.x; i < topk_length; i += kThreadsPerExpert)
+    __syncthreads();
+    for (int e = threadIdx.x; e < slots; e += blockDim.x)
     {
-        int const expert_id = topk_ids[i];
-        if ((expert_id < 0 || expert_id >= num_experts) && blockIdx.x == 0)
+        if (s_hist[e] > 0)
         {
-            int const start = atomicAdd(&atomic_buffer[num_experts], 1);
-            input_permutation[start] = -1;
-            output_permutation[i] = topk_length;
+            s_base[e] = s_off[e] + atomicAdd(&fill[e], s_hist[e]);
         }
-        else if (expert_id == blk_expert_id)
+    }
+    __syncthreads();
+#pragma unroll
+    for (int j = 0; j < kRouteItems; ++j)
+    {
+        if (slot[j] < 0)
         {
-            int start = atomicAdd(&atomic_buffer[expert_id], 1);
-            input_permutation[start] = i / topk;
-            output_permutation[i] = start;
+            continue;
         }
+        int64_t const i = first + j * kRouteThreads;
+        int32_t const pos = s_base[slot[j]] + rank[j];
+        bool const valid = slot[j] < num_experts;
+        input_permutation[pos] = valid ? static_cast<int32_t>(i / topk) : -1;
+        output_permutation[i] = valid ? pos : topk_length;
     }
 }
 
@@ -435,7 +506,10 @@ std::vector<at::Tensor> get_moe_mm_data(at::Tensor const& topk_ids, int64_t num_
     auto i32 = topk_ids.options();
     int64_t const topk_length = topk_ids.numel();
 
-    at::Tensor atomic_buffer = at::zeros({num_experts + 1}, i32);
+    // counts [E + 1] then fill [E + 1], zeroed in one launch.
+    at::Tensor counters = at::zeros({2 * (num_experts + 1)}, i32);
+    int32_t* counts = counters.data_ptr<int32_t>();
+    int32_t* fill = counts + num_experts + 1;
     at::Tensor expert_offsets = at::empty({num_experts + 1}, i32.dtype(at::kLong));
     at::Tensor problem_sizes = at::empty({2, num_experts, 3}, i32);
     at::Tensor problem_sizes1 = problem_sizes[0];
@@ -444,24 +518,15 @@ std::vector<at::Tensor> get_moe_mm_data(at::Tensor const& topk_ids, int64_t num_
     at::Tensor output_permutation = at::empty({topk_length}, i32);
 
     bool const swap_ab = topk_length <= kSwapAbThreshold;
-    int const num_threads = static_cast<int>(std::min<int64_t>(kThreadsPerExpert, std::max<int64_t>(topk_length, 1)));
-    if (swap_ab)
-    {
-        compute_problem_sizes<true><<<num_experts, num_threads, 0, stream>>>(topk_ids.data_ptr<int32_t>(),
-            problem_sizes1.data_ptr<int32_t>(), problem_sizes2.data_ptr<int32_t>(), atomic_buffer.data_ptr<int32_t>(),
-            static_cast<int>(topk_length), static_cast<int>(n), static_cast<int>(k));
-    }
-    else
-    {
-        compute_problem_sizes<false><<<num_experts, num_threads, 0, stream>>>(topk_ids.data_ptr<int32_t>(),
-            problem_sizes1.data_ptr<int32_t>(), problem_sizes2.data_ptr<int32_t>(), atomic_buffer.data_ptr<int32_t>(),
-            static_cast<int>(topk_length), static_cast<int>(n), static_cast<int>(k));
-    }
-    compute_expert_offsets<<<1, 1, 0, stream>>>(problem_sizes1.data_ptr<int32_t>(), expert_offsets.data_ptr<int64_t>(),
-        atomic_buffer.data_ptr<int32_t>(), static_cast<int>(num_experts), swap_ab);
-    compute_arg_sorts<<<num_experts, num_threads, 0, stream>>>(topk_ids.data_ptr<int32_t>(),
-        input_permutation.data_ptr<int32_t>(), output_permutation.data_ptr<int32_t>(),
-        atomic_buffer.data_ptr<int32_t>(), static_cast<int>(topk_length), static_cast<int>(topk_ids.size(1)));
+    int const blocks = static_cast<int>(std::max<int64_t>((topk_length + kRouteChunk - 1) / kRouteChunk, 1));
+    size_t const slots = static_cast<size_t>(num_experts + 1);
+    count_expert_pairs<<<blocks, kRouteThreads, slots * sizeof(int32_t), stream>>>(
+        topk_ids.data_ptr<int32_t>(), counts, static_cast<int>(topk_length), static_cast<int>(num_experts));
+    auto scatter = swap_ab ? scatter_expert_pairs<true> : scatter_expert_pairs<false>;
+    scatter<<<blocks, kRouteThreads, 3 * slots * sizeof(int32_t), stream>>>(topk_ids.data_ptr<int32_t>(), counts, fill,
+        expert_offsets.data_ptr<int64_t>(), problem_sizes1.data_ptr<int32_t>(), problem_sizes2.data_ptr<int32_t>(),
+        input_permutation.data_ptr<int32_t>(), output_permutation.data_ptr<int32_t>(), static_cast<int>(topk_length),
+        static_cast<int>(topk_ids.size(1)), static_cast<int>(num_experts), static_cast<int>(n), static_cast<int>(k));
     return {expert_offsets, problem_sizes1, problem_sizes2, input_permutation, output_permutation};
 }
 

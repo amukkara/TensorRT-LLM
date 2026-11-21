@@ -15,8 +15,9 @@
 """MoE forward on vLLM's SM90 CUTLASS 3.x grouped GEMM with per-token / per-channel FP8 scales.
 
 The GEMM and the routing-data kernels are compiled on first use as a torch
-extension (``csrc/``); the per-token quantization, the SwiGLU and the weighted
-unpermute are Triton kernels.
+extension (``csrc/``); the per-token quantization (which writes each token to
+its pairs' expert-sorted rows), the SwiGLU and the weighted unpermute are
+Triton kernels.
 """
 
 import functools
@@ -28,10 +29,7 @@ import triton
 import triton.language as tl
 
 from ..fused_moe_triton_fp8_block_scale import _FP8_E4M3_MAX
-from ..fused_moe_triton_fp8_per_channel import (
-    _swiglu_per_token_quant_fp8_kernel,
-    per_token_quant_fp8,
-)
+from ..fused_moe_triton_fp8_per_channel import _swiglu_per_token_quant_fp8_kernel
 
 _CSRC = Path(__file__).resolve().parent / "csrc"
 _REPO_ROOT = Path(__file__).resolve().parents[5]
@@ -81,29 +79,33 @@ def load_extension():
 
 
 @triton.jit
-def _gather_rows_kernel(
-    src_ptr,
-    src_scale_ptr,
-    dst_ptr,
-    dst_scale_ptr,
+def _quant_scatter_rows_kernel(
+    x_ptr,
     perm_ptr,
+    q_ptr,
+    s_ptr,
     K,
-    stride_src,
-    stride_dst,
+    num_rows,
+    stride_x,
+    stride_q,
+    TOP_K: tl.constexpr,
     BLOCK_K: tl.constexpr,
+    FP8_MAX: tl.constexpr,
 ):
-    """dst[r] = src[perm[r]], dst_scale[r] = src_scale[perm[r]] (zero for perm < 0)."""
-    r = tl.program_id(0).to(tl.int64)
-    src_row = tl.load(perm_ptr + r).to(tl.int64)
-    valid = src_row >= 0
-    src_row = tl.where(valid, src_row, 0)
-    for k0 in range(0, K, BLOCK_K):
-        offs = k0 + tl.arange(0, BLOCK_K)
-        mask = offs < K
-        x = tl.load(src_ptr + src_row * stride_src + offs, mask=mask & valid, other=0.0)
-        tl.store(dst_ptr + r * stride_dst + offs, x, mask=mask)
-    s = tl.load(src_scale_ptr + src_row)
-    tl.store(dst_scale_ptr + r, tl.where(valid, s, 0.0))
+    """Quantizes token t's row to FP8 as ``_per_token_quant_fp8_kernel`` does and writes it, with its dequantization
+    scale, to the permuted rows ``perm[t * TOP_K + k]`` of its pairs (pairs at ``num_rows`` have no row)."""
+    t = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, BLOCK_K)
+    mask = offs < K
+    x = tl.load(x_ptr + t * stride_x + offs, mask=mask, other=0.0).to(tl.float32)
+    quant_scale = tl.math.div_rn(FP8_MAX, tl.maximum(tl.max(tl.abs(x)), 1e-10))
+    q = (x * quant_scale).to(tl.float8e4nv)
+    scale = tl.math.div_rn(1.0, quant_scale)
+    for k in tl.static_range(TOP_K):
+        row = tl.load(perm_ptr + t * TOP_K + k).to(tl.int64)
+        if row < num_rows:
+            tl.store(q_ptr + row * stride_q + offs, q, mask=mask)
+            tl.store(s_ptr + row, scale)
 
 
 @triton.jit
@@ -170,16 +172,29 @@ def run_vllm_cutlass_fp8_per_channel_moe(
         return output
 
     topk_ids = token_selected_experts.to(torch.int32).contiguous()
-    expert_offsets, ps1, ps2, input_perm, output_perm = ext.get_moe_mm_data(
+    expert_offsets, ps1, ps2, _, output_perm = ext.get_moe_mm_data(
         topk_ids, num_experts, intermediate, hidden
     )
     expert_offsets = expert_offsets[:-1]
 
-    x_q, x_scales = per_token_quant_fp8(x.contiguous())
+    # Rows of pairs routed outside [0, num_experts) belong to no expert group and stay unwritten.
+    x = x.contiguous()
     a1 = torch.empty((num_rows, hidden), dtype=torch.float8_e4m3fn, device=device)
     a1_scales = torch.empty((num_rows,), dtype=torch.float32, device=device)
-    _gather_rows_kernel[(num_rows,)](
-        x_q, x_scales, a1, a1_scales, input_perm, hidden, x_q.stride(0), a1.stride(0), BLOCK_K=1024
+    block_k = triton.next_power_of_2(hidden)
+    _quant_scatter_rows_kernel[(num_tokens,)](
+        x,
+        output_perm,
+        a1,
+        a1_scales,
+        hidden,
+        num_rows,
+        x.stride(0),
+        a1.stride(0),
+        TOP_K=top_k,
+        BLOCK_K=block_k,
+        FP8_MAX=_FP8_E4M3_MAX,
+        num_warps=8 if block_k >= 4096 else 4,
     )
 
     ic1 = torch.empty((num_rows, gate_up_size), dtype=torch.bfloat16, device=device)
