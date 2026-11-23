@@ -1537,8 +1537,9 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
         if residual is None:
             residual = hidden_states
             hidden_states = self.input_layernorm(hidden_states)
-        if spec_metadata is not None and spec_metadata.is_layer_capture(
-                self.layer_idx):
+        capture = spec_metadata is not None and spec_metadata.is_layer_capture(
+            self.layer_idx)
+        if capture:
             self.fusion_config.POST_MOE_FUSION = False
 
         if self.fusion_config.PRE_MOE_FUSION:
@@ -1600,11 +1601,11 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
         # The MoE block defers its shared-expert finalize to
         # _post_moe_norm_fold / _post_moe_gate_norm_fold where no all-reduce
         # follows.
-        defer_shared_expert_finalize = (
-            (self.post_moe_norm_fold or self.post_moe_gate_norm_fold)
-            and lora_params is None and not torch.compiler.is_compiling()
-            and not (spec_metadata is not None
-                     and spec_metadata.is_layer_capture(self.layer_idx)))
+        defer_shared_expert_finalize = ((self.post_moe_norm_fold
+                                         or self.post_moe_gate_norm_fold)
+                                        and lora_params is None
+                                        and not torch.compiler.is_compiling()
+                                        and not capture)
         hidden_states = self.mlp(
             mlp_input,
             attn_metadata,
@@ -1624,13 +1625,21 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
             fold = (_post_moe_gate_norm_fold
                     if self.post_moe_gate_norm_fold else _post_moe_norm_fold)
             hidden_states, residual = fold(self, hidden_states, residual)
+            if capture:
+                # The fold's residual output is the layer output.
+                spec_metadata.maybe_capture_hidden_states(
+                    self.layer_idx, residual)
         else:
-            if spec_metadata and spec_metadata.is_layer_capture(self.layer_idx):
+            if capture and self.next_layer_layernorm is None:
                 spec_metadata.maybe_capture_hidden_states(
                     self.layer_idx, hidden_states, residual)
             if self.next_layer_layernorm is not None:
                 hidden_states, residual = self.next_layer_layernorm(
                     hidden_states, residual)
+                if capture:
+                    # The fused add + norm's residual output is the layer output.
+                    spec_metadata.maybe_capture_hidden_states(
+                        self.layer_idx, residual)
                 if isinstance(hidden_states, Fp8NormOutput):
                     # The norm also wrote the next layer's E4M3 input: GDN
                     # reads both, attention only the E4M3 copy.
