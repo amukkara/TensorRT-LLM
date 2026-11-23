@@ -523,10 +523,12 @@ def _post_moe_norm_fold(layer: nn.Module,
 
 def _post_moe_gate_norm_fold(layer: nn.Module,
                              mlp_output: "_DeferredSharedExpertFinalize",
-                             residual: torch.Tensor):
+                             residual: torch.Tensor,
+                             residual_copy: Optional[torch.Tensor] = None):
     """Without a MoE-output all-reduce: the shared-expert gate, residual add and
     ``next_layer_layernorm`` in one launch, with that norm's per-token FP8 quantization where it
-    has one (``fp8_per_token_out``); returns what that norm returns."""
+    has one (``fp8_per_token_out``); returns what that norm returns. ``residual_copy`` also
+    receives the updated residual."""
     norm = layer.next_layer_layernorm
     routed = mlp_output.routed_output
     if routed.shape[0] == 0:
@@ -534,7 +536,8 @@ def _post_moe_gate_norm_fold(layer: nn.Module,
             routed, mlp_output.shared_gate_logits, mlp_output.shared_output)
         return norm(hidden_states, residual)
     args = (routed, mlp_output.shared_output, mlp_output.shared_gate_logits,
-            residual, norm.weight, norm.variance_epsilon, norm.use_gemma)
+            residual, norm.weight, norm.variance_epsilon, norm.use_gemma,
+            residual_copy)
     if norm.fp8_per_token_out:
         normed, fp8, scale = gate_add_rms_norm_fp8_per_token(*args)
         return Fp8PerTokenQuantizedTensor(fp8, scale, normed), residual
@@ -1621,11 +1624,21 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
             hidden_states, residual = _post_moe_allreduce(
                 self, hidden_states, residual)
         elif isinstance(hidden_states, _DeferredSharedExpertFinalize):
-            fold = (_post_moe_gate_norm_fold
-                    if self.post_moe_gate_norm_fold else _post_moe_norm_fold)
-            hidden_states, residual = fold(self, hidden_states, residual)
-            if capture:
-                # The fold's residual output is the layer output.
+            # The fold's residual output is the layer output; the gate fold
+            # writes it straight into the capture buffer where it can.
+            capture_out = None
+            if capture and self.post_moe_gate_norm_fold:
+                capture_out = spec_metadata.capture_destination(
+                    self.layer_idx, residual.shape[0])
+                if capture_out is not None and capture_out.dtype != residual.dtype:
+                    capture_out = None
+            if self.post_moe_gate_norm_fold:
+                hidden_states, residual = _post_moe_gate_norm_fold(
+                    self, hidden_states, residual, capture_out)
+            else:
+                hidden_states, residual = _post_moe_norm_fold(
+                    self, hidden_states, residual)
+            if capture and capture_out is None:
                 spec_metadata.maybe_capture_hidden_states(
                     self.layer_idx, residual)
         else:

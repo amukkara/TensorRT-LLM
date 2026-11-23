@@ -1585,6 +1585,15 @@ class SpecMetadata:
         model. Use this method to record them. By default, does nothing.
         """
 
+    def capture_destination(self, layer_id: int,
+                            num_tokens: int) -> Optional[torch.Tensor]:
+        """Where ``maybe_capture_hidden_states(layer_id, x)`` would store the
+        first ``num_tokens`` rows of an already-summed ``x``, as a strided view
+        a producer can write directly, or None when the capture must go through
+        ``maybe_capture_hidden_states``. By default, None.
+        """
+        return None
+
     def _scan_one_model_sampling(
         self, requests: list["LlmRequest"]
     ) -> tuple[list[tuple[float, int, float, float, int]], list[int]]:

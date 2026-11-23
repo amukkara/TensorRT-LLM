@@ -54,12 +54,15 @@ def _add_rms_norm_fp8_per_token_kernel(
     SH,
     GL,
     stride_sh,
+    C,
+    stride_c,
     BLOCK_N: tl.constexpr,
     HAS_RESIDUAL: tl.constexpr,
     WEIGHT_IS_DELTA: tl.constexpr,
     MIN_SCALE: tl.constexpr,
     HAS_GATE: tl.constexpr = False,
     QUANT: tl.constexpr = True,
+    HAS_RESIDUAL_COPY: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
@@ -74,6 +77,8 @@ def _add_rms_norm_fp8_per_token_kernel(
     if HAS_RESIDUAL:
         x += tl.load(R + row * stride_r + cols, mask=mask, other=0.0).to(tl.float32)
         tl.store(R + row * stride_r + cols, x.to(R.dtype.element_ty), mask=mask)
+        if HAS_RESIDUAL_COPY:
+            tl.store(C + row * stride_c + cols, x.to(R.dtype.element_ty), mask=mask)
     rstd = 1.0 / tl.sqrt(tl.sum(x * x, axis=0) / N + eps)
     w = tl.load(W + cols, mask=mask, other=0.0).to(tl.float32)
     if WEIGHT_IS_DELTA:
@@ -123,6 +128,8 @@ def add_rms_norm_fp8_per_token(
             x,
             x,
             0,
+            x,
+            0,
             BLOCK_N=block_n,
             HAS_RESIDUAL=residual is not None,
             WEIGHT_IS_DELTA=weight_is_delta,
@@ -144,11 +151,14 @@ def _(x, residual, weight, eps, weight_is_delta):
 
 
 def _launch_gate_add_rms_norm(
-    x, shared, gate_logits, residual, weight, eps, weight_is_delta, y, q, scale
+    x, shared, gate_logits, residual, weight, eps, weight_is_delta, y, q, scale, residual_copy=None
 ):
     M, N = x.shape
     assert x.stride(-1) == 1 and residual.stride(-1) == 1 and shared.stride(-1) == 1
     assert shared.shape == x.shape and gate_logits.numel() == M
+    if residual_copy is not None:
+        assert residual_copy.shape == residual.shape and residual_copy.stride(-1) == 1
+        assert residual_copy.dtype == residual.dtype
     if M == 0:
         return
     gate_flat = gate_logits.reshape(M)
@@ -172,17 +182,22 @@ def _launch_gate_add_rms_norm(
             shared,
             gate_flat,
             shared.stride(0),
+            residual_copy if residual_copy is not None else residual,
+            residual_copy.stride(0) if residual_copy is not None else 0,
             BLOCK_N=triton.next_power_of_2(N),
             HAS_RESIDUAL=True,
             WEIGHT_IS_DELTA=weight_is_delta,
             MIN_SCALE=FP8_MIN_SCALE,
             HAS_GATE=True,
             QUANT=quant,
+            HAS_RESIDUAL_COPY=residual_copy is not None,
             num_warps=16 if M <= 2048 else 4,
         )
 
 
-@torch.library.custom_op("trtllm::gate_add_rms_norm_fp8_per_token", mutates_args=("residual",))
+@torch.library.custom_op(
+    "trtllm::gate_add_rms_norm_fp8_per_token", mutates_args=("residual", "residual_copy")
+)
 def gate_add_rms_norm_fp8_per_token(
     x: torch.Tensor,
     shared: torch.Tensor,
@@ -191,23 +206,25 @@ def gate_add_rms_norm_fp8_per_token(
     weight: torch.Tensor,
     eps: float,
     weight_is_delta: bool,
+    residual_copy: Optional[torch.Tensor] = None,
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``add_rms_norm_fp8_per_token`` of ``x + sigmoid(gate_logits) * shared``: a MoE block's routed
     output, its shared expert's output and per-token gate logits, then the residual add, RMSNorm and
     per-token FP8 quantization, bit for bit the separate gate kernel followed by that op.
+    ``residual_copy``, when given, also receives the updated residual (any row stride).
     """
     y = torch.empty_like(x)
     q = torch.empty_like(x, dtype=torch.float8_e4m3fn)
     scale = torch.empty((x.shape[0], 1), dtype=torch.float32, device=x.device)
     _launch_gate_add_rms_norm(
-        x, shared, gate_logits, residual, weight, eps, weight_is_delta, y, q, scale
+        x, shared, gate_logits, residual, weight, eps, weight_is_delta, y, q, scale, residual_copy
     )
     return y, q, scale
 
 
 @gate_add_rms_norm_fp8_per_token.register_fake
-def _(x, shared, gate_logits, residual, weight, eps, weight_is_delta):
-    del shared, gate_logits, residual, weight, eps, weight_is_delta
+def _(x, shared, gate_logits, residual, weight, eps, weight_is_delta, residual_copy=None):
+    del shared, gate_logits, residual, weight, eps, weight_is_delta, residual_copy
     return (
         torch.empty_like(x),
         torch.empty_like(x, dtype=torch.float8_e4m3fn),
@@ -215,7 +232,7 @@ def _(x, shared, gate_logits, residual, weight, eps, weight_is_delta):
     )
 
 
-@torch.library.custom_op("trtllm::gate_add_rms_norm", mutates_args=("residual",))
+@torch.library.custom_op("trtllm::gate_add_rms_norm", mutates_args=("residual", "residual_copy"))
 def gate_add_rms_norm(
     x: torch.Tensor,
     shared: torch.Tensor,
@@ -224,18 +241,19 @@ def gate_add_rms_norm(
     weight: torch.Tensor,
     eps: float,
     weight_is_delta: bool,
+    residual_copy: Optional[torch.Tensor] = None,
 ) -> torch.Tensor:
     """``gate_add_rms_norm_fp8_per_token`` without the quantization: returns the normed output."""
     y = torch.empty_like(x)
     _launch_gate_add_rms_norm(
-        x, shared, gate_logits, residual, weight, eps, weight_is_delta, y, None, None
+        x, shared, gate_logits, residual, weight, eps, weight_is_delta, y, None, None, residual_copy
     )
     return y
 
 
 @gate_add_rms_norm.register_fake
-def _(x, shared, gate_logits, residual, weight, eps, weight_is_delta):
-    del shared, gate_logits, residual, weight, eps, weight_is_delta
+def _(x, shared, gate_logits, residual, weight, eps, weight_is_delta, residual_copy=None):
+    del shared, gate_logits, residual, weight, eps, weight_is_delta, residual_copy
     return torch.empty_like(x)
 
 
