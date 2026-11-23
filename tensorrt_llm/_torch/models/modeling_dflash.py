@@ -22,6 +22,8 @@ try:
 except ImportError:
     _flashinfer_rope = None
 from ..distributed import AllReduce
+from ..modules.embedding import Embedding
+from ..modules.linear import Linear
 from ..modules.logits_processor import scale_and_soft_cap_logits
 from ..pyexecutor.config_utils import (
     _is_sliding_attention_layer,
@@ -972,6 +974,74 @@ class DFlashForCausalLM(nn.Module):
             self._is_neox = True
 
         self._rope_initialized = True
+
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """Run every distinct linear layer of the drafter once at each row count
+        an eager generation pass gives it, so the GEMM kernels those counts pick
+        are loaded before serving; returns the number of GEMMs run.
+
+        The decode-kernel prewarm hook ``DecoderWarmup`` calls on every module
+        that defines it. A step that mixes context and generation requests runs
+        the drafter eagerly over ``block_size`` query rows per generation
+        request and its head over ``block_size - 1`` rows per request, for any
+        request count up to the maximum batch size. cuBLAS picks a kernel per
+        row count, and lazy module loading loads each on its first launch, which
+        waits for the queued GPU work to drain: in a serving step that stalls the
+        GPU for tens of milliseconds. Layers split over tensor-parallel ranks are
+        skipped, since their forward would enter a collective.
+        """
+        max_batch_size = getattr(self.model_config, "max_batch_size", None)
+        if not verify_batches or not max_batch_size or not self.block_size:
+            return 0
+        rows_per_request = {self.block_size, max(self.block_size - 1, 1)}
+        row_counts = sorted({r * n for r in rows_per_request for n in range(1, max_batch_size + 1)})
+        row_counts = [m for m in row_counts if m <= max_num_tokens]
+        seen = set()
+        run = 0
+        for module in self.modules():
+            # Embedding derives from Linear but takes token ids.
+            if not isinstance(module, (Linear, nn.Linear)) or isinstance(module, Embedding):
+                continue
+            if getattr(module, "tp_size", 1) > 1 or getattr(module, "weight", None) is None:
+                continue
+            dtype = getattr(module, "dtype", None) or module.weight.dtype
+            key = (
+                type(module),
+                module.in_features,
+                module.out_features,
+                dtype,
+                module.weight.dtype,
+                getattr(module, "bias", None) is not None,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            x = torch.zeros(row_counts[-1], module.in_features, dtype=dtype, device="cuda")
+            for m in row_counts:
+                module(x[:m])
+            run += len(row_counts)
+        # The DFlash 2 selector scores candidate pairs with a batched matmul
+        # whose cuBLAS kernel depends on the batch count (requests x positions).
+        selector = getattr(self, "candidate_selector", None)
+        if selector is not None:
+            positions = max(self.block_size - 1, 1)
+            top_k = selector.top_k
+            hidden_size = selector.hidden_projection.in_features
+            for n in range(1, max_batch_size + 1):
+                selector(
+                    torch.zeros(n, positions, top_k, dtype=torch.long, device="cuda"),
+                    torch.zeros(n, positions, top_k, dtype=torch.float32, device="cuda"),
+                    torch.zeros(
+                        n,
+                        positions,
+                        hidden_size,
+                        dtype=selector.hidden_projection.weight.dtype,
+                        device="cuda",
+                    ),
+                    torch.zeros(n, dtype=torch.long, device="cuda"),
+                )
+            run += max_batch_size
+        return run
 
     def project_target_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Project captured target hidden states into the draft hidden space.

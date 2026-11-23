@@ -955,6 +955,9 @@ class DFlashWorker(SpecWorkerBase):
         self._kv_rewind_nc = None
         self._kv_rewind_bs = None
         self._batch_to_slot_buffer = None
+        # (projected rows, K, V) of the current step's context store, read once
+        # by the generation path of the same step.
+        self._step_context_rows = None
         self._max_ctx = 0
         self._ctx_k_buf = None  # [max_batch+1, L, max_ctx+block, nkv, hd]
         self._ctx_v_buf = None
@@ -2187,32 +2190,40 @@ class DFlashWorker(SpecWorkerBase):
         attn_metadata,
         position_ids: torch.Tensor,
         total_target_tokens: int,
-    ):
+        gen_rows: Optional[tuple[int, torch.Tensor]] = None,
+    ) -> Optional[tuple[torch.Tensor, torch.Tensor, Optional[torch.Tensor]]]:
         """Capture prefill hidden states and store as initial accumulated context.
 
         During prefill (context requests), the target model processes all prompt
         tokens.  We project their captured hidden states through fc + hidden_norm
         and store them per-request so the draft model can use the full prompt
         as cross-attention context on subsequent gen steps.
+
+        ``gen_rows`` is ``(first row, RoPE positions)`` of the generation
+        requests' rows in the same batch, whose K/V the generation path stores
+        (:meth:`_gen_context_rows`). Returns the projected rows and their K/V,
+        every row of the step, or ``None`` when nothing was projected.
         """
         if not hasattr(draft_model, "fc") or not hasattr(draft_model, "hidden_norm"):
-            return
+            return None
 
         num_ctx_tokens = attn_metadata.num_ctx_tokens
         if num_ctx_tokens == 0:
-            return
+            return None
 
-        captured_hs = spec_metadata.get_hidden_states(total_target_tokens)
+        # Project every row the target ran on, padding included, through fc +
+        # hidden_norm and then through the draft K/V projection as one batch;
+        # the context and generation rows are stored, the padding is not. A
+        # step padded to a prefill CUDA graph bucket then runs these GEMMs at
+        # the bucket sizes (as that graph's warmup did) instead of at one M per
+        # token count, whose cuBLAS kernels would load on first use in the
+        # middle of serving. The captured padding rows hold finite or stale
+        # values; GEMM and norm rows are independent, so they reach no stored row.
+        num_rows = attn_metadata.padded_num_tokens or total_target_tokens
+        captured_hs = spec_metadata.get_hidden_states(num_rows)
         if captured_hs is None:
-            return
-
-        # Project every row the target ran on through fc + hidden_norm, and
-        # later through the draft K/V projection, as one batch; only the context
-        # rows are stored. A step padded to a prefill CUDA graph bucket then
-        # runs these GEMMs at the bucket sizes (as that graph's warmup did)
-        # instead of at one M per context-token count, whose cuBLAS kernels
-        # would load on first use in the middle of serving.
-        ctx_proj = draft_model.project_target_hidden(captured_hs[:total_target_tokens])
+            return None
+        ctx_proj = draft_model.project_target_hidden(captured_hs)
 
         # Split by request and store/append accumulated context.
         # Context requests may arrive in chunks (chunked prefill), so we must
@@ -2319,27 +2330,57 @@ class DFlashWorker(SpecWorkerBase):
                 segments.append((offset, actual, row, slot, cur))
             offset += slen
 
-        if segments:
-            self._store_context_segments(draft_model, ctx_proj, segments)
+        k, v = self._store_context_segments(draft_model, ctx_proj, segments, gen_rows)
         self._write_ctx_len(ctx_len_updates, ctx_base_updates)
+        return ctx_proj, k, v
 
-    def _store_context_segments(self, draft_model, ctx_proj: torch.Tensor, segments) -> None:
+    def _gen_context_rows(
+        self, attn_metadata, spec_metadata, num_contexts: int, num_gens: int
+    ) -> Optional[tuple[int, torch.Tensor]]:
+        """``(first row, RoPE positions)`` of the generation requests' target
+        rows when the generic path of :meth:`prepare_1st_drafter_inputs` stores
+        their K/V: it then reuses the context store's projection of them."""
+        if (
+            num_gens == 0
+            or self._fused_gen_prepare_applies(spec_metadata)
+            or spec_metadata.runtime_draft_len + 1 != self._draft_tokens_per_req
+        ):
+            return None
+        slots = self._batch_to_slot_buffer.tensor[num_contexts : num_contexts + num_gens]
+        offsets = torch.arange(self._draft_tokens_per_req, dtype=torch.long, device="cuda")
+        positions = (self._ctx_len[slots].long().unsqueeze(1) + offsets).reshape(-1)
+        return attn_metadata.num_ctx_tokens, positions
+
+    def _store_context_segments(
+        self,
+        draft_model,
+        ctx_proj: torch.Tensor,
+        segments,
+        gen_rows: Optional[tuple[int, torch.Tensor]] = None,
+    ) -> tuple[torch.Tensor, Optional[torch.Tensor]]:
         """Precompute post-norm/post-RoPE K,V for the stored context chunks and
         write them to the drafter context cache, so decode iterations read them
         without re-projecting.
 
         ``segments`` holds ``(batch_offset, length, kv_row, slot, start)`` per
-        chunk. The K/V projection runs once over every row of ``ctx_proj`` (rows
-        outside the chunks get position 0 and are not stored). RoPE positions
-        are slot-local (``start`` onwards), not the target-forward positions:
-        gen-time appends and draft queries number positions from ``_ctx_len``,
-        so the stored keys must share that numbering. On a prefix-cache hit the
-        target positions start at the reused-token count; RoPE attention depends
-        only on position differences, so the uniform renumbering is exact.
+        chunk. The K/V projection runs once over every row of ``ctx_proj``:
+        rows outside the chunks and ``gen_rows`` get position 0 and are not
+        stored. RoPE positions are slot-local (``start`` onwards), not the
+        target-forward positions: gen-time appends and draft queries number
+        positions from ``_ctx_len``, so the stored keys must share that
+        numbering. On a prefix-cache hit the target positions start at the
+        reused-token count; RoPE attention depends only on position differences,
+        so the uniform renumbering is exact. Returns K and V of every row.
         """
         device = ctx_proj.device
         num_rows = ctx_proj.shape[0]
         cache_dtype = self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
+        positions = torch.zeros(num_rows, dtype=torch.long, device=device)
+        if gen_rows is not None:
+            gen_start, gen_positions = gen_rows
+            positions[gen_start : gen_start + gen_positions.numel()] = gen_positions
+        if not segments:
+            return draft_model.precompute_context_kv(ctx_proj.to(cache_dtype), positions)
         offsets, lengths, kv_rows, _, starts = zip(*segments)
         num_stored = sum(lengths)
         contiguous = all(o == sum(lengths[:j]) for j, o in enumerate(offsets))
@@ -2362,32 +2403,35 @@ class DFlashWorker(SpecWorkerBase):
         )
         if contiguous:
             batch_rows = None
-            positions = torch.zeros(num_rows, dtype=torch.long, device=device)
             positions[:num_stored] = stored_pos
         else:
             row_shift = to_device([o - f for o, f in zip(offsets, firsts)])
             batch_rows = torch.arange(num_stored, device=device) + torch.repeat_interleave(
                 row_shift, lengths_d, output_size=num_stored
             )
-            positions = torch.zeros(num_rows, dtype=torch.long, device=device)
             positions[batch_rows] = stored_pos
-        k, v = draft_model.precompute_context_kv(ctx_proj.to(cache_dtype), positions)
+        k_all, v_all = draft_model.precompute_context_kv(ctx_proj.to(cache_dtype), positions)
         # k/v: [rows, L, nkv, hd]
         if self._ctx_paged:
             if batch_rows is None:
-                k, v = k[:num_stored], (v[:num_stored] if v is not None else None)
+                k = k_all[:num_stored]
+                v = v_all[:num_stored] if v_all is not None else None
             else:
-                k, v = k[batch_rows], (v[batch_rows] if v is not None else None)
+                k = k_all[batch_rows]
+                v = v_all[batch_rows] if v_all is not None else None
             rows = torch.repeat_interleave(to_device(kv_rows), lengths_d, output_size=num_stored)
             self._store_context_kv_paged(k, v, rows, stored_pos)
-            return
+            return k_all, v_all
         # VANILLA DFlash backend (FlashAttention): a dense per-slot buffer.
         for offset, n, _, slot, start in segments:
-            self._ctx_k_buf[slot, :, start : start + n] = k[offset : offset + n].permute(1, 0, 2, 3)
-            if v is not None:
-                self._ctx_v_buf[slot, :, start : start + n] = v[offset : offset + n].permute(
+            self._ctx_k_buf[slot, :, start : start + n] = k_all[offset : offset + n].permute(
+                1, 0, 2, 3
+            )
+            if v_all is not None:
+                self._ctx_v_buf[slot, :, start : start + n] = v_all[offset : offset + n].permute(
                     1, 0, 2, 3
                 )
+        return k_all, v_all
 
     def _ensure_spec_dec_state_restored(self, attn_metadata, spec_metadata):
         # Restore first (in warmup mode kv_lens_cuda was saved and comes back
@@ -2538,9 +2582,19 @@ class DFlashWorker(SpecWorkerBase):
 
         # Capture prefill (context) hidden states for future gen steps.
         # This gives the draft model the full prompt context, not just gen tokens.
+        # The context store projects the generation rows too; the generation
+        # path takes them from this instead of projecting its own M = rows.
+        self._step_context_rows = None
         if num_contexts > 0:
-            self._store_prefill_context(
-                draft_model, spec_metadata, attn_metadata, position_ids, total_target_tokens
+            self._step_context_rows = self._store_prefill_context(
+                draft_model,
+                spec_metadata,
+                attn_metadata,
+                position_ids,
+                total_target_tokens,
+                gen_rows=self._gen_context_rows(
+                    attn_metadata, spec_metadata, num_contexts, num_gens
+                ),
             )
             # Rebuild batch_to_slot after prefill assigns new slots
             if self._ctx_buf_inited and spec_metadata.request_ids:
@@ -2557,6 +2611,8 @@ class DFlashWorker(SpecWorkerBase):
             draft_model=draft_model,
             total_target_tokens=total_target_tokens,
         )
+        # Release the step's projections before the drafter forward.
+        self._step_context_rows = None
 
         if num_gens > 0:
             with self.draft_kv_cache_context(attn_metadata, draft_kv_cache_manager):
@@ -3047,9 +3103,18 @@ class DFlashWorker(SpecWorkerBase):
                 gen_start = attn_metadata.num_ctx_tokens
                 # Target now processes exactly K+1 tokens per gen req, so the
                 # captured slice is already the full set we need to project.
-                gen_hs = captured_hs[gen_start : gen_start + num_gens * total_tokens_per_req]
-                gen_hs_to_project = gen_hs.reshape(-1, gen_hs.shape[-1])
-                projected_to_store = draft_model.project_target_hidden(gen_hs_to_project)
+                gen_end = gen_start + num_gens * total_tokens_per_req
+                # Rows the context store already projected (with this step's
+                # positions) when it ran; see _gen_context_rows.
+                step_rows = self._step_context_rows
+                if step_rows is not None and K_plus_1 != total_tokens_per_req:
+                    step_rows = None
+                if step_rows is not None:
+                    projected_to_store = step_rows[0][gen_start:gen_end]
+                else:
+                    gen_hs = captured_hs[gen_start:gen_end]
+                    gen_hs_to_project = gen_hs.reshape(-1, gen_hs.shape[-1])
+                    projected_to_store = draft_model.project_target_hidden(gen_hs_to_project)
                 if getattr(draft_model, "lilicorr", None) is not None:
                     # The last accepted output is predicted by the corresponding input
                     # row; the newly committed token itself has no target row yet.
@@ -3082,9 +3147,13 @@ class DFlashWorker(SpecWorkerBase):
                 cache_dtype = (
                     self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
                 )
-                k_new, v_new = draft_model.precompute_context_kv(
-                    proj_flat.to(cache_dtype), pos_flat
-                )
+                if step_rows is not None:
+                    k_new = step_rows[1][gen_start:gen_end]
+                    v_new = step_rows[2][gen_start:gen_end] if step_rows[2] is not None else None
+                else:
+                    k_new, v_new = draft_model.precompute_context_kv(
+                        proj_flat.to(cache_dtype), pos_flat
+                    )
                 mask_bc = mask_1d.view(-1, 1, 1, 1).to(k_new.dtype)
                 k_new.mul_(mask_bc)
                 if v_new is not None:
