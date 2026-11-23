@@ -1005,6 +1005,8 @@ class DFlashWorker(SpecWorkerBase):
         self._dflash_attention_backend = spec_config.attention_backend
         # Set by bind_target_lm_head.
         self._vocab_parallel: Optional[VocabParallelSelection] = None
+        # Whether the bound target LM head's logits come from the plain LogitsProcessor.
+        self._target_plain_logits_processor = False
         # Set by set_target_model and set_draft_model.
         self._target_model_ref: Optional[weakref.ref] = None
         self._draft_model_ref: Optional[weakref.ref] = None
@@ -1108,6 +1110,7 @@ class DFlashWorker(SpecWorkerBase):
         before the LM head) keeps the gathered logits. Binding the same head
         again keeps its selection.
         """
+        self._target_plain_logits_processor = type(logits_processor) is LogitsProcessor
         if (
             self.guided_decoder is not None
             or self.spec_config.enable_penalty
@@ -1159,6 +1162,14 @@ class DFlashWorker(SpecWorkerBase):
     @property
     def target_vocab_parallel_head(self) -> Optional[VocabParallelHead]:
         return None if self._vocab_parallel is None else self._vocab_parallel.head
+
+    @property
+    def reads_lm_head_dtype_logits(self) -> bool:
+        """The gathered target logits feed only the guided-decoder bitmask, the
+        acceptance helpers and the ``logits`` output, so they stay in the LM
+        head's dtype when the plain :class:`LogitsProcessor` produces them. A
+        bound vocab-parallel head needs :meth:`target_logits`."""
+        return self._target_plain_logits_processor and self._vocab_parallel is None
 
     def target_logits(
         self,
@@ -2535,7 +2546,15 @@ class DFlashWorker(SpecWorkerBase):
                     vocab_size = vocab_parallel.head.vocab_size
                 else:
                     gen_logits = draft_model.logits_processor(
-                        gen_hidden_states, draft_model.lm_head, attn_metadata, True
+                        gen_hidden_states,
+                        draft_model.lm_head,
+                        attn_metadata,
+                        True,
+                        **(
+                            {"keep_lm_head_dtype": True}
+                            if self._draft_reads_lm_head_dtype_logits(draft_model)
+                            else {}
+                        ),
                     )
                     # The drafter shares the target's LM head but not its logits
                     # processor, so apply the transform its config declares,
@@ -2650,6 +2669,25 @@ class DFlashWorker(SpecWorkerBase):
         variant, which reads slots 0..K-1 instead.
         """
         return dflash_draft_slot_ids(num_gens, block_size, num_draft_tokens, False, device="cuda")
+
+    def _draft_reads_lm_head_dtype_logits(self, draft_model) -> bool:
+        """Whether the block logits may stay in the LM head's dtype.
+
+        A DFlash 2 selector or LiLiCorr reads the raw block logits only through
+        their top-k (values are exact in the wider dtype) and its full-vocab
+        normalizer, then scores into an FP32 destination of its own
+        (:meth:`_dflash2_global_top_k`). Refinements and vocab maps read the
+        whole row, so they keep the FP32 logits.
+        """
+        return (
+            (
+                getattr(draft_model, "has_candidate_selector", False)
+                or getattr(draft_model, "lilicorr", None) is not None
+            )
+            and self._d2t is None
+            and type(getattr(draft_model, "logits_processor", None)) is LogitsProcessor
+            and type(self)._refine_block_logits is DFlashWorker._refine_block_logits
+        )
 
     def _refine_block_logits(
         self,
@@ -2795,13 +2833,19 @@ class DFlashWorker(SpecWorkerBase):
         sampling needs no further collective.
 
         Returns ``(candidate_ids, unary_logits, block_logits)``, where
-        ``block_logits`` is ``gen_logits`` rewritten in place when it is already
-        full-vocab (the common single-rank case) and a fresh tensor otherwise.
+        ``block_logits`` is FP32 and is ``gen_logits`` rewritten in place when it
+        is already full-vocab FP32 (the common single-rank case) and a fresh
+        tensor otherwise; the scorers overwrite every column of it.
         """
         shard = gen_logits.shape[-1]
         if shard == full_vocab:
             unary_logits, candidate_ids = vocab_top_k(gen_logits, top_k)
-            return candidate_ids, unary_logits, gen_logits
+            if gen_logits.dtype == torch.float32:
+                return candidate_ids, unary_logits, gen_logits
+            block_logits = torch.empty(
+                gen_logits.shape, dtype=torch.float32, device=gen_logits.device
+            )
+            return candidate_ids, unary_logits.float(), block_logits
 
         mapping = self.mapping
         if not (
@@ -2824,7 +2868,9 @@ class DFlashWorker(SpecWorkerBase):
         gathered = allgather(combined, mapping, dim=-1)
         unary_logits, selected = torch.topk(gathered[..., 1::2], top_k, dim=-1)
         candidate_ids = gathered[..., 0::2].gather(-1, selected).long()
-        block_logits = gen_logits.new_full((*gen_logits.shape[:-1], full_vocab), float("-inf"))
+        block_logits = gen_logits.new_full(
+            (*gen_logits.shape[:-1], full_vocab), float("-inf"), dtype=torch.float32
+        )
         return candidate_ids, unary_logits, block_logits
 
     def prepare_1st_drafter_inputs(
