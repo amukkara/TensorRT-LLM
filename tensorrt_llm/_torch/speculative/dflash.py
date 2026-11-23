@@ -2206,9 +2206,13 @@ class DFlashWorker(SpecWorkerBase):
         if captured_hs is None:
             return
 
-        # Project context tokens through fc + hidden_norm
-        ctx_hs = captured_hs[:num_ctx_tokens]
-        ctx_proj = draft_model.project_target_hidden(ctx_hs)
+        # Project every row the target ran on through fc + hidden_norm, and
+        # later through the draft K/V projection, as one batch; only the context
+        # rows are stored. A step padded to a prefill CUDA graph bucket then
+        # runs these GEMMs at the bucket sizes (as that graph's warmup did)
+        # instead of at one M per context-token count, whose cuBLAS kernels
+        # would load on first use in the middle of serving.
+        ctx_proj = draft_model.project_target_hidden(captured_hs[:total_target_tokens])
 
         # Split by request and store/append accumulated context.
         # Context requests may arrive in chunks (chunked prefill), so we must
@@ -2231,18 +2235,19 @@ class DFlashWorker(SpecWorkerBase):
             if self._ctx_block_tables is not None
             else None
         )
+        # (batch row offset, length, KV row, slot, first slot-local position)
+        # of every chunk to store, written in one batch after the loop.
+        segments = []
         for i in range(num_contexts):
             req_id = spec_metadata.request_ids[i]
             slen = int(attn_metadata._seq_lens[i])
-            chunk_proj = ctx_proj[offset : offset + slen].detach()
-            chunk_pos = position_ids[offset : offset + slen].long().detach()
 
             if slen == 0:
                 first_pos = 0
             elif host_pos is not None:
                 first_pos = int(host_pos[offset])
             else:
-                first_pos = chunk_pos[0].item()
+                first_pos = int(position_ids[offset].item())
 
             # A chunk continues what we already stored only if it starts exactly
             # where the previous one ended. Everything else -- a fresh request, a
@@ -2307,43 +2312,82 @@ class DFlashWorker(SpecWorkerBase):
             # continuation.
             self._req_ctx_pos[req_id] = first_pos + slen
             if actual > 0:
-                cache_dtype = (
-                    self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
-                )
-                chunk_proj_cast = chunk_proj[:actual].to(cache_dtype)
                 ctx_len_updates[slot] = end
-                # Precompute post-norm/post-RoPE K,V for this prefill chunk
-                # so decode iters can read without re-projecting.
-                #
-                # RoPE positions must be slot-local (cur..end), NOT the
-                # target-forward positions in chunk_pos: gen-time appends and
-                # draft queries number positions from _ctx_len, so the stored
-                # keys must share that numbering. Without KV-block reuse the
-                # two coincide, but on a prefix-cache hit chunk_pos starts at
-                # the reused-token count, which would offset every stored key
-                # from the numbering the queries use (RoPE attention depends
-                # only on position differences, so the uniform slot-local
-                # renumbering is exact).
-                local_pos = torch.arange(cur, end, dtype=torch.long, device="cuda")
-                chunk_k, chunk_v = draft_model.precompute_context_kv(chunk_proj_cast, local_pos)
-                # chunk_k/v: [actual, L, nkv, hd] → [L, actual, nkv, hd]
-                if self._ctx_paged:
-                    # Manager block tables are keyed by batch position, the
-                    # private arena's by slot. See _ctx_paged_index_args.
-                    row = i if self._ctx_block_tables is not None else slot
-                    self._store_context_kv_paged(
-                        chunk_k,
-                        chunk_v,
-                        torch.full((actual,), row, dtype=torch.long, device="cuda"),
-                        local_pos,
-                    )
-                else:  # VANILLA DFlash backend (FlashAttention)
-                    self._ctx_k_buf[slot, :, cur:end] = chunk_k.permute(1, 0, 2, 3)
-                    if chunk_v is not None:
-                        self._ctx_v_buf[slot, :, cur:end] = chunk_v.permute(1, 0, 2, 3)
+                # Manager block tables are keyed by batch position, the private
+                # arena's by slot. See _ctx_paged_index_args.
+                row = i if self._ctx_block_tables is not None else slot
+                segments.append((offset, actual, row, slot, cur))
             offset += slen
 
+        if segments:
+            self._store_context_segments(draft_model, ctx_proj, segments)
         self._write_ctx_len(ctx_len_updates, ctx_base_updates)
+
+    def _store_context_segments(self, draft_model, ctx_proj: torch.Tensor, segments) -> None:
+        """Precompute post-norm/post-RoPE K,V for the stored context chunks and
+        write them to the drafter context cache, so decode iterations read them
+        without re-projecting.
+
+        ``segments`` holds ``(batch_offset, length, kv_row, slot, start)`` per
+        chunk. The K/V projection runs once over every row of ``ctx_proj`` (rows
+        outside the chunks get position 0 and are not stored). RoPE positions
+        are slot-local (``start`` onwards), not the target-forward positions:
+        gen-time appends and draft queries number positions from ``_ctx_len``,
+        so the stored keys must share that numbering. On a prefix-cache hit the
+        target positions start at the reused-token count; RoPE attention depends
+        only on position differences, so the uniform renumbering is exact.
+        """
+        device = ctx_proj.device
+        num_rows = ctx_proj.shape[0]
+        cache_dtype = self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
+        offsets, lengths, kv_rows, _, starts = zip(*segments)
+        num_stored = sum(lengths)
+        contiguous = all(o == sum(lengths[:j]) for j, o in enumerate(offsets))
+        pinned = prefer_pinned()
+
+        def to_device(values):
+            return torch.tensor(values, dtype=torch.long, pin_memory=pinned).to(
+                device, non_blocking=True
+            )
+
+        lengths_d = to_device(lengths)
+        # Slot-local position of each stored token: its index among the stored
+        # tokens plus (start - first stored index) of its chunk.
+        firsts = [0]
+        for n in lengths[:-1]:
+            firsts.append(firsts[-1] + n)
+        pos_shift = to_device([st - f for st, f in zip(starts, firsts)])
+        stored_pos = torch.arange(num_stored, device=device) + torch.repeat_interleave(
+            pos_shift, lengths_d, output_size=num_stored
+        )
+        if contiguous:
+            batch_rows = None
+            positions = torch.zeros(num_rows, dtype=torch.long, device=device)
+            positions[:num_stored] = stored_pos
+        else:
+            row_shift = to_device([o - f for o, f in zip(offsets, firsts)])
+            batch_rows = torch.arange(num_stored, device=device) + torch.repeat_interleave(
+                row_shift, lengths_d, output_size=num_stored
+            )
+            positions = torch.zeros(num_rows, dtype=torch.long, device=device)
+            positions[batch_rows] = stored_pos
+        k, v = draft_model.precompute_context_kv(ctx_proj.to(cache_dtype), positions)
+        # k/v: [rows, L, nkv, hd]
+        if self._ctx_paged:
+            if batch_rows is None:
+                k, v = k[:num_stored], (v[:num_stored] if v is not None else None)
+            else:
+                k, v = k[batch_rows], (v[batch_rows] if v is not None else None)
+            rows = torch.repeat_interleave(to_device(kv_rows), lengths_d, output_size=num_stored)
+            self._store_context_kv_paged(k, v, rows, stored_pos)
+            return
+        # VANILLA DFlash backend (FlashAttention): a dense per-slot buffer.
+        for offset, n, _, slot, start in segments:
+            self._ctx_k_buf[slot, :, start : start + n] = k[offset : offset + n].permute(1, 0, 2, 3)
+            if v is not None:
+                self._ctx_v_buf[slot, :, start : start + n] = v[offset : offset + n].permute(
+                    1, 0, 2, 3
+                )
 
     def _ensure_spec_dec_state_restored(self, attn_metadata, spec_metadata):
         # Restore first (in warmup mode kv_lens_cuda was saved and comes back
