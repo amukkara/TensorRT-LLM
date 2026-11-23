@@ -1604,8 +1604,7 @@ class _Qwen3NextDecoderLayerBase(DecoderLayer):
         defer_shared_expert_finalize = ((self.post_moe_norm_fold
                                          or self.post_moe_gate_norm_fold)
                                         and lora_params is None
-                                        and not torch.compiler.is_compiling()
-                                        and not capture)
+                                        and not torch.compiler.is_compiling())
         hidden_states = self.mlp(
             mlp_input,
             attn_metadata,
