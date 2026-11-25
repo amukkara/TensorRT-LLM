@@ -23,7 +23,8 @@ at ~5k cached tokens (KV read ~42 us), and ~410 us on RTX PRO 6000 for 32 reques
 and page index comes from device tensors and the split count only from the batch shape, so the
 step needs no host planning and stays inside the captured CUDA graph.
 
-Generation phase only; context rows of a mixed batch run on the regular library. Disable with
+Generation phase only; context rows of a mixed batch run on ``flashinfer_fa2_context`` where it is
+enabled and takes them, else on the regular library. Disable with
 ``TLLM_FMHA_LIBS=-gqa_verify``. ``TLLM_GQA_VERIFY_CHECK=N`` compares the first N eager
 calls with the regular kernel and logs the largest difference.
 """
@@ -47,6 +48,7 @@ from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantMode
 
 from .fallback import FallbackFmha
+from .flashinfer_fa2_context import FlashInferFa2ContextFmha
 from .interface import FmhaPhase
 from .phased import FmhaParams, PhasedFmha
 
@@ -105,6 +107,14 @@ class GqaVerifyFmha(PhasedFmha):
     def __init__(self, attn: "TrtllmAttention"):
         super().__init__(attn)
         self._context_impl = FallbackFmha(attn)
+        from .registry import is_fmha_lib_enabled
+
+        self._fa2_context: Optional[FlashInferFa2ContextFmha] = None
+        if is_fmha_lib_enabled("flashinfer_fa2_context") and FlashInferFa2ContextFmha.is_available(
+            attn
+        ):
+            self._fa2_context = FlashInferFa2ContextFmha(attn)
+        self._fa2_context_call = False
         self._pool: Optional[torch.Tensor] = None
         self._pool_manager: Optional[object] = None
         self._pool_index = 0
@@ -195,10 +205,17 @@ class GqaVerifyFmha(PhasedFmha):
         forward_args: AttentionForwardArgs,
         workspace: torch.Tensor,
     ) -> None:
+        self._fa2_context_call = (
+            self._fa2_context is not None
+            and self._fa2_context.supports_context(q, metadata, forward_args)
+        )
         self._context_impl.prepare_workspace(q, k, v, metadata, forward_args, workspace)
 
     def run_context(self, params: FmhaParams) -> None:
-        self._context_impl.run_context(params)
+        if self._fa2_context_call:
+            self._fa2_context.run_context(params)
+        else:
+            self._context_impl.run_context(params)
 
     def _layer_pool(self, metadata: "TrtllmAttentionMetadata") -> torch.Tensor:
         """This layer's KV pool (HND) and how block offsets map to its pages, per manager."""

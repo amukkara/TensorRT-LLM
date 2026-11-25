@@ -35,6 +35,7 @@ def init_fmha_libs() -> dict[str, "FmhaCls"]:
     scope, so backends can import trtllm attention classes at module scope
     without an import cycle.
     """
+    from .flashinfer_fa2_context import FlashInferFa2ContextFmha
     from .flashinfer_sparse_mla import FlashInferSparseMlaFmha
     from .gqa_decode import (
         GqaDecodeFmha,
@@ -81,6 +82,8 @@ def init_fmha_libs() -> dict[str, "FmhaCls"]:
         "flashinfer_trtllm_gen": FlashInferTrtllmGenFmha,
         # SM90 / SM12x linear spec-dec verification with a 16-bit KV cache (split-KV Triton kernels).
         "gqa_verify": GqaVerifyFmha,
+        # SM12x causal context attention with a 16-bit KV cache (FlashInfer FA2 paged prefill).
+        "flashinfer_fa2_context": FlashInferFa2ContextFmha,
         # Opt-in wide-beam generation path (TLLM_FMHA_LIBS=+beam_shared_prefix);
         # takes generation-only beam-search batches ahead of the fallback.
         "beam_shared_prefix": BeamSharedPrefixFmha,
