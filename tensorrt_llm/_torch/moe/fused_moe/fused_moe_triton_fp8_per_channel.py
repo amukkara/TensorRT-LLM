@@ -96,12 +96,27 @@ _TMA_TILES = Fp8PerChannelMoeTiles(
 )
 _TMA_TILES_MAX_PAIRS = 2048
 
+# SM12x (~100 KB of shared memory per SM) above 8192 pairs, replacing the H100 128x128x128 tile:
+# FC1 + FC2 1.18x at 65536 pairs and 1.28x at 131072 (RTX PRO 6000, the shapes above); below
+# 8192 pairs the H100 tiles are as fast.
+_T = Fp8PerChannelMoeTile
+_SM12X_LARGE_TILES: tuple[tuple[int, Fp8PerChannelMoeTiles], ...] = (
+    (81920, _same_tile(_T(64, 128, 128, 8, 4, 3, False))),
+    (1 << 62, _same_tile(_T(128, 128, 64, 8, 4, 4, False))),
+)
+_SM12X_LARGE_TILES_MIN_PAIRS = 8193
+del _T
 
-def select_tile(num_pairs: int, tma: bool = False) -> Fp8PerChannelMoeTiles:
+
+def select_tile(num_pairs: int, tma: bool = False, sm12x: bool = False) -> Fp8PerChannelMoeTiles:
     """The FC1 / FC2 tiles for a batch of ``num_pairs`` (token, expert) pairs; ``tma``: the device
-    supports TMA weight loads."""
+    supports TMA weight loads; ``sm12x``: the device is an SM12x GPU."""
     if tma and 128 < num_pairs <= _TMA_TILES_MAX_PAIRS:
         return _TMA_TILES
+    if sm12x and num_pairs >= _SM12X_LARGE_TILES_MIN_PAIRS:
+        for max_pairs, tiles in _SM12X_LARGE_TILES:
+            if num_pairs <= max_pairs:
+                return tiles
     for max_pairs, tiles in _DEFAULT_TILES:
         if num_pairs <= max_pairs:
             return tiles
@@ -111,6 +126,11 @@ def select_tile(num_pairs: int, tma: bool = False) -> Fp8PerChannelMoeTiles:
 @functools.cache
 def _tma_supported(device_index: int) -> bool:
     return torch.cuda.get_device_capability(device_index)[0] >= 9
+
+
+@functools.cache
+def _is_sm12x(device_index: int) -> bool:
+    return torch.cuda.get_device_capability(device_index)[0] == 12
 
 
 @functools.lru_cache(maxsize=1024)
@@ -644,7 +664,7 @@ def run_triton_fp8_per_channel_moe(
     top_k = token_selected_experts.shape[1]
     num_pairs = num_tokens * top_k
     device = x.device
-    tiles = select_tile(num_pairs, tma=_tma_supported(device.index))
+    tiles = select_tile(num_pairs, tma=_tma_supported(device.index), sm12x=_is_sm12x(device.index))
     assert tiles.fc1.block_m == tiles.fc2.block_m
     pdl = _pdl_kwargs(device)
 
