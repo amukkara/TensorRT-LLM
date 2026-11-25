@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Linear speculative verification with a 16-bit KV cache on SM90 and SM12x: split-KV GQA Triton kernels.
+"""Linear speculative verification with a 16-bit or FP8 KV cache on SM90 and SM12x: split-KV GQA Triton kernels.
 
 With a BF16/FP16 KV cache, XQA serves a multi-token (linear spec-dec) generation step with its
 HMMA kernel, one CTA per (KV head, 16-row query tile, request) streaming the whole cache: with 16
@@ -22,6 +22,9 @@ at ~5k cached tokens (KV read ~42 us), and ~410 us on RTX PRO 6000 for 32 reques
 ``attention/kernels/gqa_verify_split_kv.py`` (~83 us and ~226 us for those shapes): every length
 and page index comes from device tensors and the split count only from the batch shape, so the
 step needs no host planning and stays inside the captured CUDA graph.
+
+An FP8 cache (e4m3, per-tensor scale) runs on the same kernels, which widen each K / V tile for
+16-bit MMAs: Q stays in the activation dtype.
 
 Generation phase only; context rows of a mixed batch run on ``flashinfer_fa2_context`` where it is
 enabled and takes them, else on the regular library. Disable with
@@ -135,7 +138,11 @@ class GqaVerifyFmha(PhasedFmha):
             return False
         if getattr(attn, "attention_chunk_size", None):
             return False
-        if QuantMode(getattr(attn, "quant_mode", 0)).has_kv_cache_quant():
+        quant_mode = QuantMode(getattr(attn, "quant_mode", 0))
+        # A 16-bit or an FP8 (e4m3, per-tensor scale) KV cache.
+        if quant_mode.has_kv_cache_quant() and not (
+            quant_mode.has_fp8_kv_cache() and not quant_mode.has_fp4_kv_cache()
+        ):
             return False
         # The module applies its position embedding itself (QK-norm + RoPE fused upstream).
         if (
@@ -269,6 +276,8 @@ class GqaVerifyFmha(PhasedFmha):
             sm_scale,
             splits,
             workspace,
+            attn.kv_scale_orig_quant,
+            attn.kv_scale_quant_orig,
         )
         if self._checks_left > 0 and not torch.cuda.is_current_stream_capturing():
             self._check(params, out)

@@ -12,7 +12,7 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Split-KV GQA attention for uniform multi-token generation over a paged 16-bit KV cache.
+"""Split-KV GQA attention for uniform multi-token generation over a paged BF16 / FP16 or FP8 KV cache.
 
 A generation step of ``q_len`` query tokens per request (linear speculative verification, or
 ``q_len == 1`` decode) attends the request's cache causally: query token ``j`` sees positions up
@@ -34,11 +34,16 @@ Every length and page index is read on the device (``kv_lens`` and the block-off
 the program count depends only on the batch shape, so a step can be captured in a CUDA graph and
 needs no host-side planning. The program count and the request count are runtime kernel arguments:
 a batch shape the graph warmup did not see (an eager mixed batch) compiles nothing new.
+
+An FP8 (e4m3) pool holds K / V times ``kv_scale_orig_quant``, as TRT-LLM's own kernels write it. The
+split kernel widens each K / V tile to the query dtype for the 16-bit MMAs, and folds the shared
+dequantization scale ``kv_scale_quant_orig`` into the softmax scale (K) and the partial output (V).
 """
 
 from __future__ import annotations
 
 import functools
+from typing import Optional
 
 import torch
 import triton
@@ -59,6 +64,12 @@ per SM. 16 query / 2 KV heads, head_dim 256, q_len 8, 32-token pages, length-bal
 H100 NVL, 16 requests at 2.7k-13k (mean 5.7k) cached tokens, 87 us (XQA's HMMA spec-dec kernel:
 352 us at ~5k tokens); RTX PRO 6000, 32 requests at 2.3k-12.6k (p50 4.5k), 226 us against a 167 us
 KV read (TRT-LLM XQA in serving: 409 us)."""
+FP8_BLOCK_N = 64
+FP8_NUM_STAGES = {9: 2, 12: 2}
+"""Split-kernel tile for an FP8 pool: a 64-token tile fills the shared memory a 32-token 16-bit tile
+does. Same H100 shapes, graph-replayed append + split + merge at 16 / 32 / 48 / 64 requests: 90 / 124 /
+193 / 253 us against 92 / 131 / 201 / 263 us with the BF16 pool (widening the tiles for the 16-bit
+MMAs, not the KV read, bounds the FP8 kernel)."""
 PROGRAMS_PER_SM = {9: 2, 12: 1}
 """Split programs per SM the split target aims for, by SM major version."""
 MAX_ROWS_POW2 = 64
@@ -78,6 +89,7 @@ def _append_kv_kernel(
     offsets_ptr,
     offsets_row_stride,
     kv_lens_ptr,
+    kv_scale_orig_quant_ptr,
     K_COL: tl.constexpr,
     V_COL: tl.constexpr,
     OFFSET_DIV: tl.constexpr,
@@ -86,6 +98,7 @@ def _append_kv_kernel(
     HEAD_DIM: tl.constexpr,
     BLOCK_KV_HEADS: tl.constexpr,
     TOKENS_PER_BLOCK: tl.constexpr,
+    KV_FP8: tl.constexpr = False,
     PDL: tl.constexpr = False,
 ):
     if PDL:
@@ -108,8 +121,14 @@ def _append_kv_kernel(
         + (pos % TOKENS_PER_BLOCK) * pool_slot_stride
         + dims[None, :]
     )
-    tl.store(dst, tl.load(src + K_COL, mask=mask), mask=mask)
-    tl.store(dst + pool_kv_stride, tl.load(src + V_COL, mask=mask), mask=mask)
+    k = tl.load(src + K_COL, mask=mask)
+    v = tl.load(src + V_COL, mask=mask)
+    if KV_FP8:
+        scale = tl.load(kv_scale_orig_quant_ptr)
+        k = (k.to(tl.float32) * scale).to(pool_ptr.dtype.element_ty)
+        v = (v.to(tl.float32) * scale).to(pool_ptr.dtype.element_ty)
+    tl.store(dst, k, mask=mask)
+    tl.store(dst + pool_kv_stride, v, mask=mask)
 
 
 # The split count follows the batch's row count; a constexpr would compile a kernel for every new
@@ -143,6 +162,7 @@ def _split_attn_kernel(
     kv_lens_ptr,
     o_part_ptr,
     lse_part_ptr,
+    kv_scale_quant_orig_ptr,
     qk_scale_log2,
     rows,
     target,
@@ -155,6 +175,7 @@ def _split_attn_kernel(
     TOKENS_PER_BLOCK: tl.constexpr,
     BLOCK_N: tl.constexpr,
     ROWS_POW2: tl.constexpr,
+    KV_FP8: tl.constexpr = False,
     PDL: tl.constexpr = False,
 ):
     if PDL:
@@ -183,6 +204,11 @@ def _split_attn_kernel(
     )[:, None] * HEAD_DIM
     q = tl.load(qkv_ptr + q_offs + dims[None, :])
     q_pos = kv_len - Q_LEN + tok
+    kv_scale = tl.load(kv_scale_quant_orig_ptr) if KV_FP8 else 1.0
+    qk_scale = qk_scale_log2 * kv_scale
+    # FP8 tiles widen to FP16 in one conversion; BF16 to FP16 is exact over FP16's normal range.
+    MMA_DTYPE: tl.constexpr = tl.float16 if KV_FP8 else qkv_ptr.dtype.element_ty
+    q = q.to(MMA_DTYPE)
 
     m_i = tl.full([M], float("-inf"), tl.float32)
     l_i = tl.zeros([M], tl.float32)
@@ -199,7 +225,7 @@ def _split_attn_kernel(
             n % TOKENS_PER_BLOCK
         ) * pool_slot_stride
         k = tl.load(head_base + kv_off[:, None] + dims[None, :], mask=valid[:, None], other=0.0)
-        s = tl.dot(q, tl.trans(k)) * qk_scale_log2
+        s = tl.dot(q, tl.trans(k.to(MMA_DTYPE))) * qk_scale
         s = tl.where(valid[None, :] & (n[None, :] <= q_pos[:, None]), s, float("-inf"))
         m_new = tl.maximum(m_i, tl.max(s, 1))
         m_safe = tl.where(m_new == float("-inf"), 0.0, m_new)
@@ -211,14 +237,14 @@ def _split_attn_kernel(
             mask=valid[:, None],
             other=0.0,
         )
-        acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
+        acc = acc * alpha[:, None] + tl.dot(p.to(MMA_DTYPE), v.to(MMA_DTYPE))
         m_i = m_new
 
     # Normalized partial output and base-2 LSE; an empty split has LSE -inf.
     part = kvh * splits + split
     l_safe = tl.where(l_i == 0.0, 1.0, l_i)
     o_offs = part.to(tl.int64) * M * HEAD_DIM + m_idx[:, None] * HEAD_DIM + dims[None, :]
-    tl.store(o_part_ptr + o_offs, acc / l_safe[:, None])
+    tl.store(o_part_ptr + o_offs, acc * (kv_scale / l_safe)[:, None])
     tl.store(
         lse_part_ptr + part * M + m_idx, tl.where(l_i == 0.0, float("-inf"), m_i + tl.log2(l_safe))
     )
@@ -336,6 +362,8 @@ def gqa_verify_attention(
     sm_scale: float,
     splits: int,
     workspace: tuple,
+    kv_scale_orig_quant: Optional[torch.Tensor] = None,
+    kv_scale_quant_orig: Optional[torch.Tensor] = None,
 ) -> None:
     """Append the step's K / V and attend every request's cache.
 
@@ -343,13 +371,24 @@ def gqa_verify_attention(
         qkv: [rows * q_len, (num_heads + 2 * num_kv_heads) * head_dim] packed Q, K, V (QK-norm and
             rotary embedding applied).
         out: [rows * q_len, num_heads * head_dim] output.
-        pool: [pages, 2, num_kv_heads, tokens_per_block, head_dim] layer pool (HND).
+        pool: [pages, 2, num_kv_heads, tokens_per_block, head_dim] layer pool (HND), BF16 / FP16 or
+            FP8 e4m3.
         block_offsets: [rows, max_blocks] block-offset entries of the requests' K pages; a pool
             page is ``entry // offset_div``.
         kv_lens: [rows] int32 device KV lengths including the step's ``q_len`` tokens.
         splits: ``num_splits(rows, num_kv_heads, device)``.
         workspace: ``allocate_workspace(n, m, head_dim, ...)`` with ``n >= num_kv_heads * splits``.
+        kv_scale_orig_quant: [1] float32 device scale K / V are multiplied by before the FP8 store;
+            required with an FP8 pool.
+        kv_scale_quant_orig: [1] float32 device scale an FP8 pool entry is multiplied by to recover
+            K / V; required with an FP8 pool.
     """
+    kv_fp8 = pool.dtype == torch.float8_e4m3fn
+    if kv_fp8 and (kv_scale_orig_quant is None or kv_scale_quant_orig is None):
+        raise ValueError("An FP8 KV pool needs kv_scale_orig_quant and kv_scale_quant_orig.")
+    if not kv_fp8:
+        # Never read: the kernels load the scales only for an FP8 pool.
+        kv_scale_orig_quant = kv_scale_quant_orig = kv_lens
     head_dim = pool.shape[-1]
     tokens_per_block = pool.shape[3]
     # Programmatic dependent launch: each kernel lets the next one launch at its entry and waits for
@@ -360,26 +399,31 @@ def gqa_verify_attention(
     pool_strides = (pool.stride(0), pool.stride(1), pool.stride(2), pool.stride(3))
     _append_kv_kernel[(rows * q_len,)](
         qkv, qkv.stride(0), pool, *pool_strides, block_offsets, block_offsets.stride(0), kv_lens,
-        K_COL=num_heads * head_dim, V_COL=(num_heads + num_kv_heads) * head_dim,
-        OFFSET_DIV=offset_div, Q_LEN=q_len, NUM_KV_HEADS=num_kv_heads, HEAD_DIM=head_dim,
+        kv_scale_orig_quant, K_COL=num_heads * head_dim,
+        V_COL=(num_heads + num_kv_heads) * head_dim, OFFSET_DIV=offset_div, Q_LEN=q_len,
+        NUM_KV_HEADS=num_kv_heads, HEAD_DIM=head_dim,
         BLOCK_KV_HEADS=triton.next_power_of_2(num_kv_heads), TOKENS_PER_BLOCK=tokens_per_block,
-        **pdl,
+        KV_FP8=kv_fp8, **pdl,
     )  # fmt: skip
     o_part, lse_part = workspace
+    sm_major = _sm_major(qkv.device.index or 0)
+    # The split layout depends on block_n, so the merge must use the split kernel's.
+    block_n = FP8_BLOCK_N if kv_fp8 else BLOCK_N
+    num_stages = (FP8_NUM_STAGES if kv_fp8 else NUM_STAGES)[sm_major]
     target = splits - rows
     assert target >= 1, "splits must come from num_splits"
     rows_pow2 = max(MAX_ROWS_POW2, triton.next_power_of_2(rows))
     _split_attn_kernel[(splits, num_kv_heads)](
         qkv, qkv.stride(0), pool, *pool_strides, block_offsets, block_offsets.stride(0), kv_lens,
-        o_part, lse_part, sm_scale * LOG2E, rows, target,
+        o_part, lse_part, kv_scale_quant_orig, sm_scale * LOG2E, rows, target,
         splits, OFFSET_DIV=offset_div, Q_LEN=q_len, GROUP=group, NUM_KV_HEADS=num_kv_heads,
-        HEAD_DIM=head_dim, TOKENS_PER_BLOCK=tokens_per_block, BLOCK_N=BLOCK_N, ROWS_POW2=rows_pow2,
-        num_warps=NUM_WARPS, num_stages=NUM_STAGES[_sm_major(qkv.device.index or 0)], **pdl,
+        HEAD_DIM=head_dim, TOKENS_PER_BLOCK=tokens_per_block, BLOCK_N=block_n, ROWS_POW2=rows_pow2,
+        KV_FP8=kv_fp8, num_warps=NUM_WARPS, num_stages=num_stages, **pdl,
     )  # fmt: skip
     merge_block_m = min(q_len * group, MERGE_BLOCK_M)
     _merge_kernel[(num_kv_heads, rows, q_len * group // merge_block_m)](
         o_part, lse_part, out, out.stride(0), kv_lens, rows, target, splits,
         Q_LEN=q_len, GROUP=group, NUM_KV_HEADS=num_kv_heads, HEAD_DIM=head_dim,
-        BLOCK_M=merge_block_m, BLOCK_N=BLOCK_N, ROWS_POW2=rows_pow2, num_warps=MERGE_NUM_WARPS,
+        BLOCK_M=merge_block_m, BLOCK_N=block_n, ROWS_POW2=rows_pow2, num_warps=MERGE_NUM_WARPS,
         **pdl,
     )  # fmt: skip
