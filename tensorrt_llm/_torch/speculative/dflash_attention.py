@@ -23,7 +23,7 @@ import torch
 
 from tensorrt_llm._torch.cute_dsl_utils import install_cutlass_dsl_compatibility
 from tensorrt_llm._torch.flashinfer_utils import IS_FLASHINFER_AVAILABLE
-from tensorrt_llm._utils import get_sm_version, is_sm_100f
+from tensorrt_llm._utils import get_sm_version, is_sm_100f, is_sm_120f
 
 # Full non-causal blocks fold their query positions into the decode heads;
 # they use the generation kernel's shape constraints.
@@ -53,6 +53,35 @@ def get_dflash_flash_attention() -> Callable[..., torch.Tensor]:
     except ImportError as error:
         raise RuntimeError("DFlash VANILLA attention requires the flash-attn package.") from error
     return flash_attn_with_kvcache
+
+
+DFLASH_XQA_PAGE_SIZE = 128
+"""Tokens per page when the VANILLA block decode reads the dense context arena through XQA: the
+arena's per-slot, per-layer row is padded to a multiple of it, so the whole arena is one pool of
+NHD pages."""
+DFLASH_XQA_WORKSPACE_BYTES = 128 << 20
+"""FlashInfer XQA workspace: 8 MB of semaphores, the rest multi-block scratch."""
+
+
+def dflash_xqa_block_decode_unavailability_reason() -> Optional[str]:
+    """Why the VANILLA block decode cannot read its arena through FlashInfer XQA, or None.
+
+    Measured on SM12x only (RTX PRO 6000, Qwen3.6 DFlash2 drafter: 1.3-1.75x over flash-attn);
+    SM90 and SM100 serve the drafter on FA4 / TRTLLM.
+    """
+    if not IS_FLASHINFER_AVAILABLE:
+        return "flashinfer is not installed"
+    if not torch.cuda.is_available() or not is_sm_120f(get_sm_version()):
+        return "XQA block decode is enabled on SM12x only"
+    return None
+
+
+@lru_cache(maxsize=1)
+def get_dflash_xqa_block_decode() -> Callable[..., torch.Tensor]:
+    """Load FlashInfer's XQA batch decode, run with one row per block query (spec-decode mode)."""
+    from flashinfer.decode import xqa_batch_decode_with_kv_cache
+
+    return xqa_batch_decode_with_kv_cache
 
 
 @lru_cache(maxsize=1)

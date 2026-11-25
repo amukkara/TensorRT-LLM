@@ -40,6 +40,7 @@ from ..pyexecutor.resource_manager import BaseResourceManager
 from .accept_stats import maybe_create_recorder
 from .dflash_attention import (
     DFLASH_FOLDED_DECODE_LOWERING,
+    DFLASH_XQA_PAGE_SIZE,
     get_dflash_paged_append,
     validate_dflash_fa4_runtime,
     validate_dflash_trtllm_gen_runtime,
@@ -139,8 +140,10 @@ def compute_dflash_ctx_buffer_bytes(
     slots (one scratch slot for padding/warmup dummies), capacity ``max_ctx_len + block_size``
     per slot, ``kv_factor`` halves for every drafter attention layer (K and V,
     so 2; the MLA drafter keeps one latent and no V, so 1). The dense layout
-    holds ``kv_factor`` contiguous ``[slots, L, capacity, Hkv, D]`` tensors;
-    the paged layout holds one ``[L, pages, kv_factor, Hkv, page, D]`` tensor
+    holds ``kv_factor`` contiguous ``[slots, L, capacity, Hkv, D]`` tensors
+    (a drafter that reads them through XQA rounds capacity up to whole
+    ``DFLASH_XQA_PAGE_SIZE`` pages, which this estimate leaves out: under 1%
+    at serving lengths); the paged layout holds one ``[L, pages, kv_factor, Hkv, page, D]`` tensor
     whose per-slot capacity is rounded up to whole pages.
 
     ``paged`` selects the layout. At runtime the caller passes the resolved
@@ -1770,6 +1773,9 @@ class DFlashWorker(SpecWorkerBase):
                 (num_slots,), page_size, dtype=torch.int32, device="cuda"
             )
         else:  # dense private arena (VANILLA, unpaged)
+            # The XQA block decode reads the arena as pages: whole pages per row.
+            if getattr(draft_model, "reads_dense_ctx_as_pages", lambda: False)():
+                capacity = -(-capacity // DFLASH_XQA_PAGE_SIZE) * DFLASH_XQA_PAGE_SIZE
             self._check_ctx_arena_fits(capacity, num_slots, L, nkv, hd, dtype, kv_factor)
             kv_shape = (num_slots, L, capacity, nkv, hd)
             self._ctx_k_buf = torch.zeros(kv_shape, dtype=dtype, device="cuda")

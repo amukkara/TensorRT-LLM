@@ -2,9 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 #
 import math
+import os
 from dataclasses import replace
 from typing import Dict, Optional
 
+import numpy as np
 import torch
 import torch.nn.functional as F
 from torch import nn
@@ -33,13 +35,17 @@ from ..pyexecutor.config_utils import (
 from ..speculative.dflash2_block_conv import dflash2_grouped_conv_fused
 from ..speculative.dflash_attention import (
     DFLASH_FOLDED_DECODE_LOWERING,
+    DFLASH_XQA_PAGE_SIZE,
+    DFLASH_XQA_WORKSPACE_BYTES,
     DFlashTrtllmGenOps,
     dflash_trtllm_gen_unavailability_reason,
+    dflash_xqa_block_decode_unavailability_reason,
     get_dflash_fa4_fwd,
     get_dflash_flash_attention,
     get_dflash_folded_decode_chunk_size,
     get_dflash_paged_append,
     get_dflash_trtllm_gen_ops,
+    get_dflash_xqa_block_decode,
 )
 from ..speculative.interface import SpeculativeDecodingMode
 from ..speculative.spec_tail_kernels import DraftBlockPlacement
@@ -718,6 +724,13 @@ class DFlashForCausalLM(nn.Module):
         # Each backend loads only its own ops; the rest stay None so the
         # shared paged prologue can read them unconditionally.
         self._dflash_flash_attention = None
+        # VANILLA on SM12x reads its dense arena through FlashInfer XQA instead
+        # of flash-attn when the drafter's shape allows it; settled on first use
+        # (the attention modules must exist), see _xqa_block_decode_applies.
+        self._dflash_xqa_block_decode = None
+        self._xqa_applies = None
+        self._xqa_workspace = None
+        self.register_buffer("_xqa_masks", None, persistent=False)
         self._dflash_trtllm_gen_ops = None
         self._dflash_fa4_fwd = None
         self._dflash_paged_append = None
@@ -990,6 +1003,7 @@ class DFlashForCausalLM(nn.Module):
         GPU for tens of milliseconds. Layers split over tensor-parallel ranks are
         skipped, since their forward would enter a collective.
         """
+        self._prewarm_xqa_block_decode()
         max_batch_size = getattr(self.model_config, "max_batch_size", None)
         if not verify_batches or not max_batch_size or not self.block_size:
             return 0
@@ -1042,6 +1056,107 @@ class DFlashForCausalLM(nn.Module):
                 )
             run += max_batch_size
         return run
+
+    def _xqa_block_decode_reason(self) -> Optional[str]:
+        """Why the VANILLA block decode keeps flash-attn rather than FlashInfer XQA, or None.
+
+        XQA runs the block as one speculative-decode request per drafter request (``block_size``
+        query rows, a bit mask over the block's own keys, the window applied per row) and reads
+        the dense arena as pages of ``DFLASH_XQA_PAGE_SIZE`` tokens, so it needs the block within
+        a 32-row mask, a head geometry XQA compiles, and every non-causal window reaching the
+        block's last key.
+        """
+        if self.dflash_attention_backend != "VANILLA" or not self._uses_worker_attention_backend:
+            return "the drafter does not run the shared VANILLA block decode"
+        if os.environ.get("TLLM_DFLASH_VANILLA_XQA", "1") == "0":
+            return "disabled by TLLM_DFLASH_VANILLA_XQA=0"
+        reason = dflash_xqa_block_decode_unavailability_reason()
+        if reason is not None:
+            return reason
+        if getattr(self, "_kv_factor", 2) != 2:
+            return "the context cache stores a single latent per token"
+        attn0 = self.model.layers[0].self_attn
+        num_heads, num_kv_heads, head_dim = (
+            attn0.num_heads,
+            attn0.num_key_value_heads,
+            attn0.head_dim,
+        )
+        if num_kv_heads <= 0 or num_heads % num_kv_heads or head_dim % 16 or head_dim > 256:
+            return f"head geometry {num_heads}/{num_kv_heads}/{head_dim}"
+        block_size = self.block_size or 0
+        if not 2 <= block_size <= 32:
+            return f"block_size {block_size}"
+        for layer_idx in range(len(self.model.layers)):
+            causal, (_, right) = self._resolve_block_attention(layer_idx)
+            if not causal and 0 <= right < block_size - 1:
+                return f"layer {layer_idx}'s right window {right} cuts the block"
+        return None
+
+    def _xqa_block_decode_applies(self) -> bool:
+        if self._xqa_applies is None:
+            reason = self._xqa_block_decode_reason()
+            self._xqa_applies = reason is None
+            if self._xqa_applies:
+                self._dflash_xqa_block_decode = get_dflash_xqa_block_decode()
+            if self.dflash_attention_backend == "VANILLA":
+                logger.info(
+                    "DFlash VANILLA block decode: "
+                    + ("FlashInfer XQA" if self._xqa_applies else f"flash-attn ({reason})")
+                )
+        return self._xqa_applies
+
+    def reads_dense_ctx_as_pages(self) -> bool:
+        """Whether the block decode reads the dense context arena as ``DFLASH_XQA_PAGE_SIZE``-token
+        pages, so the worker must round each (slot, layer) row up to whole pages."""
+        return self._xqa_block_decode_applies()
+
+    def _xqa_block_buffers(self, rows: int, block_size: int, device) -> tuple:
+        """The XQA workspace and the [2, rows, block_size, words] uint16 masks (full, causal)."""
+        masks = self._xqa_masks
+        if (
+            self._xqa_workspace is None
+            or masks is None
+            or masks.size(1) < rows
+            or masks.size(2) != block_size
+        ):
+            if torch.cuda.is_current_stream_capturing():
+                raise RuntimeError(
+                    "DFlash XQA block decode buffers requested during CUDA graph capture; "
+                    "prewarm_decode_kernels must run first."
+                )
+            if self._xqa_workspace is None:
+                self._xqa_workspace = torch.zeros(
+                    DFLASH_XQA_WORKSPACE_BYTES, dtype=torch.uint8, device=device
+                )
+            rows = max(rows, (getattr(self.model_config, "max_batch_size", 0) or 0) + 1)
+            words = (block_size + 31) // 32 * 2
+            bits = np.zeros((2, block_size), dtype=np.uint64)
+            bits[0] = (1 << block_size) - 1
+            bits[1] = [(1 << (i + 1)) - 1 for i in range(block_size)]
+            packed = np.stack([(bits >> (16 * w)) & 0xFFFF for w in range(words)], -1)
+            masks = torch.from_numpy(packed.astype(np.uint16)).to(device)
+            self._xqa_masks = masks.unsqueeze(1).expand(2, rows, block_size, words).contiguous()
+        return self._xqa_workspace, self._xqa_masks
+
+    def _prewarm_xqa_block_decode(self) -> None:
+        """Build the XQA modules the block decode will launch (one per window flag) outside capture."""
+        if not self._xqa_block_decode_applies():
+            return
+        attn0 = self.model.layers[0].self_attn
+        nh, nkv, hd = attn0.num_heads, attn0.num_key_value_heads, attn0.head_dim
+        dtype = self.fc.weight.dtype if hasattr(self, "fc") else torch.bfloat16
+        block_size = self.block_size
+        workspace, masks = self._xqa_block_buffers(1, block_size, "cuda")
+        pages = torch.zeros(1, DFLASH_XQA_PAGE_SIZE, nkv, hd, dtype=dtype, device="cuda")
+        table = torch.zeros(1, 1, dtype=torch.int32, device="cuda")
+        seq_lens = torch.full((1,), block_size, dtype=torch.int32, device="cuda").view(torch.uint32)
+        q = torch.zeros(block_size, nh, hd, dtype=dtype, device="cuda")
+        lefts = {self._resolve_block_attention(i)[1][0] >= 0 for i in range(len(self.model.layers))}
+        for windowed in lefts:
+            self._dflash_xqa_block_decode(
+                q, (pages, pages), workspace, table, seq_lens, DFLASH_XQA_PAGE_SIZE,
+                bmm1_scale=hd**-0.5, window_left=block_size if windowed else -1, kv_layout="NHD",
+                q_len_per_req=block_size, mask=masks[0, :1])  # fmt: skip
 
     def project_target_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Project captured target hidden states into the draft hidden space.
@@ -1992,6 +2107,31 @@ class DFlashForCausalLM(nn.Module):
             append_positions = (
                 (cache_seqlens_i32.view(-1, 1) + self._dflash_block_offsets).reshape(-1).long()
             )
+            use_xqa = self._xqa_block_decode_applies()
+            if use_xqa:
+                # The arena [slots, layers, rows, kv_heads, head_dim] is one pool of
+                # NHD pages: page (slot * layers + layer) * pages_per_row + j.
+                num_layers, row_len = ctx_k_cache.size(1), ctx_k_cache.size(2)
+                if row_len % DFLASH_XQA_PAGE_SIZE:
+                    raise RuntimeError(
+                        f"DFlash XQA block decode needs arena rows padded to "
+                        f"{DFLASH_XQA_PAGE_SIZE} tokens, got {row_len}."
+                    )
+                xqa_page_shape = (-1, DFLASH_XQA_PAGE_SIZE, num_kv_heads_per_rank, head_dim)
+                xqa_k_pages = ctx_k_cache.view(xqa_page_shape)
+                xqa_v_pages = ctx_v_cache.view(xqa_page_shape)
+                pages_per_row = row_len // DFLASH_XQA_PAGE_SIZE
+                page_idx = torch.arange(
+                    num_layers * pages_per_row, dtype=torch.int32, device=ctx_k_cache.device
+                ).view(num_layers, 1, pages_per_row)
+                # [layers, B, pages_per_row]
+                xqa_tables = page_idx + (cache_batch_idx_i32 * (num_layers * pages_per_row)).view(
+                    1, -1, 1
+                )
+                xqa_seq_lens = seq_lens_after.contiguous().view(torch.uint32)
+                xqa_workspace, xqa_masks = self._xqa_block_buffers(
+                    B, block_size, ctx_k_cache.device
+                )
 
         # Flatten query positions once for the fused QK-norm-RoPE kernel.
         query_positions_flat_i32 = query_positions.reshape(-1).to(torch.int32)
@@ -2190,6 +2330,26 @@ class DFlashForCausalLM(nn.Module):
                 ctx_v_cache[append_batch_indices, layer_idx, append_positions] = (
                     v_noise_bshd.reshape(kv_row_shape)
                 )
+            if self.dflash_attention_backend == "VANILLA" and use_xqa:
+                # One speculative-decode request per drafter request: the block's
+                # rows sit at the end of the sequence, the mask covers the block's
+                # own keys and the window applies per row.
+                out = torch.empty_like(Q_bshd, memory_format=torch.contiguous_format)
+                self._dflash_xqa_block_decode(
+                    Q_bshd.reshape(B * block_size, num_heads_per_rank, head_dim).contiguous(),
+                    (xqa_k_pages, xqa_v_pages),
+                    xqa_workspace,
+                    xqa_tables[layer_idx],
+                    xqa_seq_lens,
+                    ctx_k_cache.size(2),
+                    bmm1_scale=head_dim**-0.5,
+                    window_left=window_size[0],
+                    out=out.view(B * block_size, num_heads_per_rank, head_dim),
+                    kv_layout="NHD",
+                    q_len_per_req=block_size,
+                    mask=xqa_masks[1 if causal else 0, :B],
+                )
+            elif self.dflash_attention_backend == "VANILLA":
                 layer_k_cache = ctx_k_cache[:, layer_idx]
                 layer_v_cache = ctx_v_cache[:, layer_idx]
 
