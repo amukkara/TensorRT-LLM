@@ -6230,7 +6230,7 @@ class TestQwen3_6_35B_A3B(LlmapiAccuracyTestHarness):
         spec_config = DFlashDecodingConfig(
             max_draft_len=7,
             speculative_model=dflash_model_path,
-            attention_backend="FA4" if get_sm_version() == 90 else "AUTO")
+            attention_backend="FA4" if get_sm_version() == 90 else "VANILLA")
 
         with LLM(model_path,
                  trust_remote_code=True,
