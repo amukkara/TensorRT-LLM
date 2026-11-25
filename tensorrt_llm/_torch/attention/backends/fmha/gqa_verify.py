@@ -12,18 +12,19 @@
 # WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 # See the License for the specific language governing permissions and
 # limitations under the License.
-"""Linear speculative verification on SM90 with a 16-bit KV cache: split-KV GQA Triton kernels.
+"""Linear speculative verification with a 16-bit KV cache on SM90 and SM12x: split-KV GQA Triton kernels.
 
 With a BF16/FP16 KV cache, XQA serves a multi-token (linear spec-dec) generation step with its
-HMMA kernel, one CTA per (KV head, 16-row query tile, request) streaming the whole cache: on H100
-with 16 requests x 8 tokens, 16 query / 2 KV heads, head_dim 256 and ~5k cached tokens it takes
-~350 us per layer against a ~42 us KV read. This library runs the step on the split-KV kernels
-of ``attention/kernels/gqa_verify_split_kv.py`` (~83 us for that shape): every length and page
-index comes from device tensors and the split count only from the batch shape, so the step
-needs no host planning and stays inside the captured CUDA graph.
+HMMA kernel, one CTA per (KV head, 16-row query tile, request) streaming the whole cache: with 16
+query / 2 KV heads and head_dim 256 it takes ~350 us per layer on H100 for 16 requests x 8 tokens
+at ~5k cached tokens (KV read ~42 us), and ~410 us on RTX PRO 6000 for 32 requests x 8 tokens
+(KV read ~170 us). This library runs the step on the split-KV kernels of
+``attention/kernels/gqa_verify_split_kv.py`` (~83 us and ~226 us for those shapes): every length
+and page index comes from device tensors and the split count only from the batch shape, so the
+step needs no host planning and stays inside the captured CUDA graph.
 
 Generation phase only; context rows of a mixed batch run on the regular library. Disable with
-``TLLM_FMHA_LIBS=-gqa_verify_sm90``. ``TLLM_GQA_VERIFY_CHECK=N`` compares the first N eager
+``TLLM_FMHA_LIBS=-gqa_verify``. ``TLLM_GQA_VERIFY_CHECK=N`` compares the first N eager
 calls with the regular kernel and logs the largest difference.
 """
 
@@ -40,7 +41,7 @@ from tensorrt_llm._torch.attention.backends.interface import (
     AttentionInputType,
     PredefinedAttentionMask,
 )
-from tensorrt_llm._utils import get_sm_version
+from tensorrt_llm._utils import get_sm_version, is_sm_120f
 from tensorrt_llm.functional import PositionEmbeddingType
 from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantMode
@@ -55,7 +56,7 @@ if TYPE_CHECKING:
         TrtllmAttentionMetadata,
     )
 
-LIB_NAME = "gqa_verify_sm90"
+LIB_NAME = "gqa_verify"
 CHECK_ENV = "TLLM_GQA_VERIFY_CHECK"
 
 # Partial-state buffers by (device, query rows per KV head, head_dim), shared by the layers of a
@@ -96,7 +97,7 @@ def _kernels():
     return gqa_verify_split_kv
 
 
-class GqaVerifySm90Fmha(PhasedFmha):
+class GqaVerifyFmha(PhasedFmha):
     """Generation-phase library for linear spec-dec verification; see the module docstring."""
 
     supports_workspace_reclamation = False
@@ -112,7 +113,10 @@ class GqaVerifySm90Fmha(PhasedFmha):
 
     @classmethod
     def _is_available(cls, attn: "TrtllmAttention") -> bool:
-        if not torch.cuda.is_available() or get_sm_version() != 90:
+        if not torch.cuda.is_available():
+            return False
+        sm = get_sm_version()
+        if sm != 90 and not is_sm_120f(sm):
             return False
         if (
             getattr(attn, "is_mla_enable", False)

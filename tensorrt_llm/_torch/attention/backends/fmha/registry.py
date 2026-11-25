@@ -43,7 +43,7 @@ def init_fmha_libs() -> dict[str, "FmhaCls"]:
         GqaSegmentedFmha,
         GqaSplitKvFmha,
     )
-    from .gqa_verify_sm90 import GqaVerifySm90Fmha
+    from .gqa_verify import GqaVerifyFmha
     from .msa_decode import MsaDecodeFmha
     from .msa_prefill import MsaPrefillFmha
     from .prims_ts_block_sparse import PrimsTSBlockSparseFmha
@@ -79,8 +79,8 @@ def init_fmha_libs() -> dict[str, "FmhaCls"]:
         "gqa_segmented": GqaSegmentedFmha,
         "gqa_decode": GqaDecodeFmha,
         "flashinfer_trtllm_gen": FlashInferTrtllmGenFmha,
-        # SM90 linear spec-dec verification with a 16-bit KV cache (split-KV Triton kernels).
-        "gqa_verify_sm90": GqaVerifySm90Fmha,
+        # SM90 / SM12x linear spec-dec verification with a 16-bit KV cache (split-KV Triton kernels).
+        "gqa_verify": GqaVerifyFmha,
         # Opt-in wide-beam generation path (TLLM_FMHA_LIBS=+beam_shared_prefix);
         # takes generation-only beam-search batches ahead of the fallback.
         "beam_shared_prefix": BeamSharedPrefixFmha,

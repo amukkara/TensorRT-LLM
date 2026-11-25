@@ -53,10 +53,14 @@ MERGE_BLOCK_M = 4
 MERGE_NUM_WARPS = 4
 BLOCK_N = 32
 NUM_WARPS = 4
-NUM_STAGES = 3
-"""Tile of the split kernel. H100 NVL, 16 requests x q_len 8, 16 query / 2 KV heads, head_dim 256,
-2.7k-13k (mean 5.7k) cached tokens in 32-token pages: 87 us with length-balanced splits (one fixed
-split count per request: 124 us; XQA's HMMA spec-dec kernel: 352 us at ~5k tokens)."""
+NUM_STAGES = {9: 3, 12: 2}
+"""Pipeline stages of the split kernel by SM major version; 2 fits SM12x's 100 KB of shared memory
+per SM. 16 query / 2 KV heads, head_dim 256, q_len 8, 32-token pages, length-balanced splits:
+H100 NVL, 16 requests at 2.7k-13k (mean 5.7k) cached tokens, 87 us (XQA's HMMA spec-dec kernel:
+352 us at ~5k tokens); RTX PRO 6000, 32 requests at 2.3k-12.6k (p50 4.5k), 226 us against a 167 us
+KV read (TRT-LLM XQA in serving: 409 us)."""
+PROGRAMS_PER_SM = {9: 2, 12: 1}
+"""Split programs per SM the split target aims for, by SM major version."""
 MAX_ROWS_POW2 = 64
 """Requests the in-kernel prefix sum covers without recompiling (a larger batch compiles once per
 power of two)."""
@@ -275,8 +279,12 @@ def _num_sms(device_index: int) -> int:
 
 
 @functools.lru_cache(maxsize=8)
+def _sm_major(device_index: int) -> int:
+    return torch.cuda.get_device_capability(device_index)[0]
+
+
 def _sm90_or_newer(device_index: int) -> bool:
-    return torch.cuda.get_device_capability(device_index)[0] >= 9
+    return _sm_major(device_index) >= 9
 
 
 def _use_pdl(device_index: int) -> bool:
@@ -285,9 +293,10 @@ def _use_pdl(device_index: int) -> bool:
 
 def _split_target(rows: int, num_kv_heads: int, device_index: int) -> int:
     """Chunks per KV head the batch's cache is cut into: with the up to ``rows`` extra splits that
-    rounding each request up to whole chunks adds (half of that on average), the programs fill two
-    per SM."""
-    return max(1, 2 * _num_sms(device_index) // num_kv_heads - rows // 2)
+    rounding each request up to whole chunks adds (half of that on average), the programs fill
+    ``PROGRAMS_PER_SM`` per SM."""
+    per_sm = PROGRAMS_PER_SM[_sm_major(device_index)]
+    return max(1, per_sm * _num_sms(device_index) // num_kv_heads - rows // 2)
 
 
 def num_splits(rows: int, num_kv_heads: int, device: torch.device) -> int:
@@ -365,7 +374,7 @@ def gqa_verify_attention(
         o_part, lse_part, sm_scale * LOG2E, rows, target,
         splits, OFFSET_DIV=offset_div, Q_LEN=q_len, GROUP=group, NUM_KV_HEADS=num_kv_heads,
         HEAD_DIM=head_dim, TOKENS_PER_BLOCK=tokens_per_block, BLOCK_N=BLOCK_N, ROWS_POW2=rows_pow2,
-        num_warps=NUM_WARPS, num_stages=NUM_STAGES, **pdl,
+        num_warps=NUM_WARPS, num_stages=NUM_STAGES[_sm_major(qkv.device.index or 0)], **pdl,
     )  # fmt: skip
     merge_block_m = min(q_len * group, MERGE_BLOCK_M)
     _merge_kernel[(num_kv_heads, rows, q_len * group // merge_block_m)](
