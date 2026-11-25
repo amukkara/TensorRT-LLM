@@ -792,13 +792,9 @@ class DFlashForCausalLM(nn.Module):
             dspark_layer_window_size(self._use_swa, self._swa_window, layer_types, i)
             for i in range(num_draft_layers)
         ]
-        # A wrong resolution costs acceptance without raising, and the inputs
-        # come from three config fields, so log what was resolved.
-        logger.info(
-            f"DFlash draft attention windows: use_swa={self._use_swa}, "
-            f"swa_window_size={self._swa_window}, layer_types={layer_types}, "
-            f"window_size per layer: {self._layer_windows}"
-        )
+        # The effective per-layer attention (this override or the HF sliding
+        # window) is logged on first use by _resolve_block_attention.
+        self._block_attention: Optional[list[tuple[bool, tuple[int, int]]]] = None
 
         # DFlash 2 (https://inco.ai/blog/dflash2/) keeps the DFlash block decode
         # and adds per-sublayer convolutions plus a pairwise candidate selector.
@@ -1801,13 +1797,34 @@ class DFlashForCausalLM(nn.Module):
         return True, (sliding_window - 1, 0)
 
     def _resolve_block_attention(self, layer_idx: int) -> tuple[bool, tuple[int, int]]:
-        causal, window_size = self._get_attention_mask_args(layer_idx)
-        swa_window = (
-            self._layer_windows[layer_idx] if layer_idx < len(self._layer_windows) else (-1, -1)
-        )
-        if swa_window != (-1, -1):
-            window_size = swa_window
-        return causal, window_size
+        """(causal, flash-attn window_size) of one draft layer's block attention.
+
+        Resolved for every layer on first use, after subclass constructors have
+        set their attention flags. A wrong resolution costs acceptance without
+        raising, and its inputs come from several config fields, so the result
+        is logged.
+        """
+        if self._block_attention is None:
+            # A DSpark-style window (self._layer_windows) overrides the HF one.
+            resolve = lambda causal, window, swa_window: (  # noqa: E731
+                causal,
+                window if swa_window == (-1, -1) else swa_window,
+            )
+            self._block_attention = [
+                resolve(
+                    *self._get_attention_mask_args(i),
+                    self._layer_windows[i] if i < len(self._layer_windows) else (-1, -1),
+                )
+                for i in range(len(self.model.layers))
+            ]
+            logger.info(
+                "DFlash draft block attention per layer (causal, window_size): "
+                f"{self._block_attention}; use_swa={self._use_swa}, "
+                f"swa_window_size={self._swa_window}, "
+                f"sliding_window={getattr(self.config, 'sliding_window', None)}, "
+                f"layer_types={getattr(self.config, 'layer_types', None)}"
+            )
+        return self._block_attention[layer_idx]
 
     def validate_block_attention_windows(self) -> list[str]:
         """Report how the TRTLLM block decode serves each draft layer's mask.
