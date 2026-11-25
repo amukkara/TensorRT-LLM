@@ -65,7 +65,11 @@ def _gdc_wait_with_memory_clobber():
     )
 
 
-@triton.jit
+# In a mixed batch the state and replay slots are the generation rows of
+# whole-batch index vectors, split at row ``num_prefills``
+# (``Qwen3NextGatedDeltaNet._iteration_context``), so their alignment follows the
+# batch and is not part of the compile key.
+@triton.jit(do_not_specialize_on_alignment=["h0_indices", "replay_indices"])
 def _cached_replay_kernel(
     q,
     k,
