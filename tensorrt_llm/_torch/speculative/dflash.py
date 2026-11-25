@@ -13,6 +13,7 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+import functools
 import os
 import weakref
 from collections import deque
@@ -60,16 +61,28 @@ if TYPE_CHECKING:
     from ...llmapi.llm_args import DFlashDecodingConfig
 
 
+# Shared memory per SM that FlashInfer's filtered top-k needs; its tie-break modes run only there.
+_FLASHINFER_FILTERED_TOP_K_SMEM = 128 * 1024
+
+
+@functools.lru_cache(maxsize=None)
+def _flashinfer_tie_break_top_k_supported(device_index: int) -> bool:
+    props = torch.cuda.get_device_properties(device_index)
+    return props.shared_memory_per_multiprocessor >= _FLASHINFER_FILTERED_TOP_K_SMEM
+
+
 def vocab_top_k(logits: torch.Tensor, k: int) -> Tuple[torch.Tensor, torch.Tensor]:
     """``torch.topk(logits, k, dim=-1)`` over a vocabulary-wide last dimension.
 
-    On CUDA this runs FlashInfer's top-k, which reads each row in a few radix passes instead of
-    ``torch.topk``'s sort-based selection. Its values come back sorted in descending order and equal
-    values rank the lower index first, so the result is one ``torch.topk`` may return.
+    On a GPU with enough shared memory for FlashInfer's filtered top-k (SM90, SM100), this runs
+    that kernel, which reads each row in a few radix passes instead of ``torch.topk``'s sort-based
+    selection. Its values come back sorted in descending order and equal values rank the lower
+    index first, so the result is one ``torch.topk`` may return.
     """
     if (
         IS_FLASHINFER_AVAILABLE
         and logits.is_cuda
+        and _flashinfer_tie_break_top_k_supported(logits.device.index or 0)
         and logits.dtype in (torch.float32, torch.float16, torch.bfloat16)
         and logits.dim() >= 2
         and logits.stride(-1) == 1
