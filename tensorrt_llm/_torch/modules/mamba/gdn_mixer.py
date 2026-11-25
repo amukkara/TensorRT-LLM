@@ -30,6 +30,7 @@ from tensorrt_llm._torch.modules.fla.fused_sigmoid_gating_recurrent import (
 )
 from tensorrt_llm._torch.modules.fla.utils import tensor_cache
 from tensorrt_llm._utils import (
+    get_sm_version,
     is_flashinfer_gdn_decode_supported_arch,
     is_flashinfer_gdn_prefill_supported_arch,
     is_sm_100f,
@@ -1024,6 +1025,9 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         self._in_proj_qkvz_rows: int = 0
         self._in_proj_b_col: int = 0
         self._in_proj_a_col: int = 0
+        # On SM120 the fused projection runs on trtllm::cublas_mm, whose SM120 table holds tuned cuBLASLt configs
+        # for this weight at speculative-verify row counts (cublasScaledMMLut.h); other shapes take its heuristic.
+        self._in_proj_use_cublas_mm = get_sm_version() == 120
         self.dt_bias = nn.Parameter(
             torch.ones(
                 (self.num_v_heads // self.attn_tp_size),
@@ -1302,7 +1306,14 @@ class Qwen3NextGatedDeltaNet(nn.Module):
         """
         fused_weight = self._in_proj_fused_weight
         if fused_weight is not None:
-            projected = torch.nn.functional.linear(hidden_states, fused_weight)
+            if (
+                self._in_proj_use_cublas_mm
+                and hidden_states.dim() == 2
+                and hidden_states.is_contiguous()
+            ):
+                projected = torch.ops.trtllm.cublas_mm(hidden_states, fused_weight.t(), None, None)
+            else:
+                projected = torch.nn.functional.linear(hidden_states, fused_weight)
             num_tokens = projected.shape[0]
             n_gate = self.num_v_heads_per_tp
             mixed_qkv = projected[:, : self.conv_dim_per_tp]

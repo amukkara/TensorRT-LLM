@@ -108,6 +108,11 @@ inline const AlgoListType sm120_bf16_algo_list = {
     // [-algo67 -m_tile495 -m_stages35 -m_numsK1 -m_reduction0 -m_swizzle0 -m_custom30 -m_mma0 -m_cga0]
     {{32, 1536, 262144}, {67, 495, 35, 1, 0, 0, 30, 0}},
     {{64, 1536, 262144}, {67, 495, 35, 1, 0, 0, 30, 0}},
+    // Qwen3.5 / 3.6 GatedDeltaNet fused input projection ([qkvz | b | a], hidden 2048, 12352 rows), m 129-256
+    // (speculative-decoding verify steps): 41.5-42 us at m 160-256 against 47-66 us for the heuristic's algo
+    // (28 us weight read). No single config of m 257-512 beats the heuristic at every m there.
+    // [-algo67 -m_tile30 -m_stages34 -m_numsK1 -m_reduction0 -m_swizzle0 -m_custom23 -m_mma0 -m_cga0]
+    {{256, 2048, 12352}, {67, 30, 34, 1, 0, 0, 23, 0}},
 };
 
 // bf16*bf16->fp32->bf16
