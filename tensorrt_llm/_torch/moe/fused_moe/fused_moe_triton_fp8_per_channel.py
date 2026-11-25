@@ -61,10 +61,15 @@ class Fp8PerChannelMoeTile(NamedTuple):
 
 
 class Fp8PerChannelMoeTiles(NamedTuple):
-    """The FC1 and FC2 launch configurations of one batch; both share ``block_m``."""
+    """The FC1 and FC2 launch configurations of one batch; both share ``block_m``.
+
+    ``fc1_swiglu``: FC1 applies the SwiGLU in its epilogue, and its ``block_n`` counts the columns of
+    the SwiGLU output (``block_n`` up and ``block_n`` gate columns per program).
+    """
 
     fc1: Fp8PerChannelMoeTile
     fc2: Fp8PerChannelMoeTile
+    fc1_swiglu: bool = False
 
 
 def _same_tile(tile: Fp8PerChannelMoeTile) -> Fp8PerChannelMoeTiles:
@@ -98,11 +103,23 @@ _TMA_TILES_MAX_PAIRS = 2048
 
 # SM12x (~100 KB of shared memory per SM) above 8192 pairs, replacing the H100 128x128x128 tile:
 # FC1 + FC2 1.18x at 65536 pairs and 1.28x at 131072 (RTX PRO 6000, the shapes above); below
-# 8192 pairs the H100 tiles are as fast.
+# 8192 pairs the H100 tiles are as fast. FC1 applies the SwiGLU in its epilogue on the same tile with
+# half the output columns, which stores half the bytes: FC1 + SwiGLU + quantization 1.05-1.10x at
+# 65536-131072 pairs, bit for bit the separate SwiGLU's output.
 _T = Fp8PerChannelMoeTile
 _SM12X_LARGE_TILES: tuple[tuple[int, Fp8PerChannelMoeTiles], ...] = (
-    (81920, _same_tile(_T(64, 128, 128, 8, 4, 3, False))),
-    (1 << 62, _same_tile(_T(128, 128, 64, 8, 4, 4, False))),
+    (
+        81920,
+        Fp8PerChannelMoeTiles(
+            _T(64, 64, 128, 8, 4, 3, False), _T(64, 128, 128, 8, 4, 3, False), fc1_swiglu=True
+        ),
+    ),
+    (
+        1 << 62,
+        Fp8PerChannelMoeTiles(
+            _T(128, 64, 64, 8, 4, 4, False), _T(128, 128, 64, 8, 4, 4, False), fc1_swiglu=True
+        ),
+    ),
 )
 _SM12X_LARGE_TILES_MIN_PAIRS = 8193
 del _T
@@ -162,8 +179,12 @@ def _per_token_quant_fp8_kernel(
     stride_qm,
     BLOCK_K: tl.constexpr,
     FP8_MAX: tl.constexpr,
+    PDL: tl.constexpr = False,
 ):
     """Quantize one row to FP8 with one scale: ``q = x * FP8_MAX / amax``."""
+    if PDL:
+        tl.extra.cuda.gdc_launch_dependents()
+        gdc_wait_with_memory_clobber()
     row = tl.program_id(0).to(tl.int64)
     offs = tl.arange(0, BLOCK_K)
     mask = offs < K
@@ -318,11 +339,19 @@ def _fused_moe_fp8_per_channel_kernel(
     EVEN_K: tl.constexpr,
     SWAP_AB: tl.constexpr,
     PDL: tl.constexpr = False,
+    swiglu_limit=0.0,
+    SWIGLU: tl.constexpr = False,
+    HAS_LIMIT: tl.constexpr = False,
+    CLAMP_AFTER_SILU: tl.constexpr = False,
 ):
     """C[r, n] = (sum_k A_fp8[r // top_k, k] * B_fp8[e(r), n, k]) * a_scale[r // top_k] * b_scale[e(r), n].
 
     One program per (block of BLOCK_SIZE_M sorted (token, expert) slots,
     BLOCK_SIZE_N output columns). C row ``r`` holds slot ``r``.
+
+    ``SWIGLU``: B holds (up | gate) rows, 2 * N of them, and C[r, n] is the SwiGLU of the up and gate
+    outputs of column n, each first rounded to C's dtype, as ``_swiglu_per_token_quant_fp8_kernel``
+    computes it from a stored FC1 output.
     """
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
@@ -353,6 +382,8 @@ def _fused_moe_fp8_per_channel_kernel(
         b_ptr + off_expert * stride_be + offs_k[:, None] * stride_bk + offs_bn[None, :] * stride_bn
     )
 
+    if SWIGLU:
+        gate_acc = tl.zeros((BLOCK_SIZE_M, BLOCK_SIZE_N), dtype=tl.float32)
     if SWAP_AB:
         accumulator = tl.zeros((BLOCK_SIZE_N, BLOCK_SIZE_M), dtype=tl.float32)
     else:
@@ -361,14 +392,20 @@ def _fused_moe_fp8_per_channel_kernel(
         if EVEN_K:
             a = tl.load(a_ptrs, mask=token_mask[:, None], other=0.0)
             b = tl.load(b_ptrs)
+            if SWIGLU:
+                b_gate = tl.load(b_ptrs + N * stride_bn)
         else:
             k_mask = offs_k < K - k_start
             a = tl.load(a_ptrs, mask=token_mask[:, None] & k_mask[None, :], other=0.0)
             b = tl.load(b_ptrs, mask=k_mask[:, None], other=0.0)
+            if SWIGLU:
+                b_gate = tl.load(b_ptrs + N * stride_bn, mask=k_mask[:, None], other=0.0)
         if SWAP_AB:
             accumulator = tl.dot(tl.trans(b, (1, 0)), tl.trans(a, (1, 0)), acc=accumulator)
         else:
             accumulator = tl.dot(a, b, acc=accumulator)
+        if SWIGLU:
+            gate_acc = tl.dot(a, b_gate, acc=gate_acc)
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
     if SWAP_AB:
@@ -377,6 +414,20 @@ def _fused_moe_fp8_per_channel_kernel(
     a_scale = tl.load(a_scale_ptr + a_row, mask=token_mask, other=0.0)
     b_scale = tl.load(b_scale_ptr + off_expert * stride_bse + offs_bn * stride_bsn)
     accumulator *= a_scale[:, None] * b_scale[None, :]
+    if SWIGLU:
+        gate_scale = tl.load(b_scale_ptr + off_expert * stride_bse + (N + offs_bn) * stride_bsn)
+        gate_acc *= a_scale[:, None] * gate_scale[None, :]
+        up = accumulator.to(c_ptr.dtype.element_ty).to(tl.float32)
+        gate = gate_acc.to(c_ptr.dtype.element_ty).to(tl.float32)
+        if HAS_LIMIT:
+            up = tl.minimum(tl.maximum(up, -swiglu_limit), swiglu_limit)
+            if CLAMP_AFTER_SILU:
+                act = tl.minimum(_silu_ieee(gate), swiglu_limit)
+            else:
+                act = _silu_ieee(tl.minimum(gate, swiglu_limit))
+        else:
+            act = _silu_ieee(gate)
+        accumulator = act * up
 
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
     c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
@@ -487,13 +538,23 @@ def _invoke_gemm(
     top_k: int,
     tile: Fp8PerChannelMoeTile,
     pdl: dict,
+    swiglu: bool = False,
+    swiglu_limit: float | None = None,
+    swiglu_clamp_after_silu: bool = False,
 ) -> None:
-    """b: (E, N, K) FP8, b_scale: (E, N) FP32, c: (num_valid_tokens, N)."""
+    """b: (E, N, K) FP8, b_scale: (E, N) FP32, c: (num_valid_tokens, N).
+
+    ``swiglu``: b holds (up | gate) rows and c, (num_valid_tokens, N / 2), receives their SwiGLU
+    (``_fused_moe_fp8_per_channel_kernel``'s ``SWIGLU``).
+    """
     N, K = b.shape[1], b.shape[2]
+    if swiglu:
+        N //= 2
     em = sorted_token_ids.shape[0]
     grid = (triton.cdiv(em, tile.block_m) * triton.cdiv(N, tile.block_n),)
     if (
-        tile.tma
+        not swiglu
+        and tile.tma
         and tile.swap_ab
         and b.is_contiguous()
         and N % tile.block_n == 0
@@ -559,6 +620,10 @@ def _invoke_gemm(
         SWAP_AB=tile.swap_ab,
         num_warps=tile.num_warps,
         num_stages=tile.num_stages,
+        swiglu_limit=float(swiglu_limit) if swiglu_limit is not None else 0.0,
+        SWIGLU=swiglu,
+        HAS_LIMIT=swiglu_limit is not None,
+        CLAMP_AFTER_SILU=swiglu_clamp_after_silu,
         **pdl,
     )
 
@@ -671,7 +736,11 @@ def run_triton_fp8_per_channel_moe(
     sorted_token_ids, expert_ids, num_tokens_post_padded, x_q, x_scales = _align_and_quant(
         token_selected_experts, x.contiguous(), tiles.fc1.block_m, num_experts
     )
-    ic1 = torch.empty((num_pairs, gate_up_size), dtype=torch.bfloat16, device=device)
+    ic1 = torch.empty(
+        (num_pairs, intermediate if tiles.fc1_swiglu else gate_up_size),
+        dtype=torch.bfloat16,
+        device=device,
+    )
     _invoke_gemm(
         x_q,
         x_scales,
@@ -685,11 +754,27 @@ def run_triton_fp8_per_channel_moe(
         top_k,
         tiles.fc1,
         pdl,
+        swiglu=tiles.fc1_swiglu,
+        swiglu_limit=swiglu_limit,
+        swiglu_clamp_after_silu=swiglu_clamp_after_silu,
     )
 
     act_q = torch.empty((num_pairs, intermediate), dtype=torch.float8_e4m3fn, device=device)
     act_scales = torch.empty((num_pairs,), dtype=torch.float32, device=device)
-    if num_pairs > 0:
+    if num_pairs > 0 and tiles.fc1_swiglu:
+        _per_token_quant_fp8_kernel[(num_pairs,)](
+            ic1,
+            act_q,
+            act_scales,
+            intermediate,
+            ic1.stride(0),
+            act_q.stride(0),
+            BLOCK_K=triton.next_power_of_2(intermediate),
+            FP8_MAX=_FP8_E4M3_MAX,
+            num_warps=4,
+            **pdl,
+        )
+    elif num_pairs > 0:
         block_i = triton.next_power_of_2(intermediate)
         _swiglu_per_token_quant_fp8_kernel[(num_pairs,)](
             ic1,
