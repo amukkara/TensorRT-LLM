@@ -2302,13 +2302,10 @@ class DFlashForCausalLM(nn.Module):
                     )
             elif self.dflash_attention_backend == "FA4":
                 layer_cache = ctx_kv_cache[layer_idx]
+                # The append reads strided K / V rows, e.g. views into the fused qkv output.
                 paged_append(
-                    append_key=k_noise_bshd.reshape(
-                        -1, num_kv_heads_per_rank, head_dim
-                    ).contiguous(),
-                    append_value=v_noise_bshd.reshape(
-                        -1, num_kv_heads_per_rank, head_dim
-                    ).contiguous(),
+                    append_key=k_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim),
+                    append_value=v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim),
                     batch_indices=append_batch_indices,
                     positions=append_positions,
                     paged_kv_cache=layer_cache,
