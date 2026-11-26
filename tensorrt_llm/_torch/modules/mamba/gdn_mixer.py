@@ -844,6 +844,36 @@ def _verify_intermediate_state_indices(
     return indices[:num_decodes]
 
 
+# SM90 partitioned cached replay runs the warp-MMA CuTe kernel of the qwen4_exp target with one CTA per
+# (request, q/k head), 2 warps and the state streamed through registers. TRTLLM_GDN_CUTE_REPLAY=0 selects Triton.
+_CUTE_REPLAY_SM90 = os.environ.get("TRTLLM_GDN_CUTE_REPLAY", "1") == "1"
+_CUTE_REPLAY_SM90_CONFIG = dict(warps=2, pf=0, minb=4, early_acc=False, smem_tiles=False)
+
+
+@functools.cache
+def _cute_cached_replay_module():
+    from tensorrt_llm._torch.modeling_v2.models.qwen4_exp.qwen3_8_flash_next_fp8__sm_103__unified.ops.ssm import (
+        gdn_cached_replay_cute__verify,
+    )
+
+    return gdn_cached_replay_cute__verify
+
+
+def _use_cute_cached_replay(
+    ssm_states: torch.Tensor, key: torch.Tensor, value: torch.Tensor, history_size: int
+) -> bool:
+    if not _CUTE_REPLAY_SM90 or get_sm_version() != 90 or ssm_states.dtype != torch.bfloat16:
+        return False
+    _, _, num_k_heads, k_dim = key.shape
+    num_v_heads, v_dim = value.shape[2], value.shape[3]
+    return (
+        k_dim == 128
+        and v_dim == 128
+        and history_size == 16
+        and (num_k_heads, num_v_heads) in _cute_cached_replay_module().GEOMETRIES
+    )
+
+
 def _verify_conv_launch(num_decodes: int, conv_dim: int) -> tuple[Optional[int], Optional[int]]:
     """(BLOCK_N, num_warps) of the verify step's conv1d update, or (None, None) for the kernel's default (128, 4).
 
@@ -1739,6 +1769,39 @@ class Qwen3NextGatedDeltaNet(nn.Module):
                 cache_base=layer_cache.cache_base[slots],
                 history_size=replay_metadata.replay_history_size,
                 output=output_d,
+            )
+        if (
+            replay_work_items is not None
+            and use_all_layer_commit
+            and _use_cute_cached_replay(ssm_states, key, value, replay_metadata.replay_history_size)
+        ):
+            cute = _cute_cached_replay_module()
+            return cute.cached_replay_update(
+                q=query,
+                k=key,
+                v=value,
+                g=a,
+                beta=b,
+                A_log=self.A_log,
+                dt_bias=self.dt_bias,
+                launch_with_pdl=True,
+                ssm_states=ssm_states,
+                state_indices=state_indices,
+                old_u=layer_cache.old_x,
+                old_k=layer_cache.old_B,
+                old_G=layer_cache.old_dt,
+                old_beta=None,
+                cache_buf_idx=layer_cache.cache_buf_idx,
+                prev_num_accepted_tokens=layer_cache.prev_num_accepted_tokens,
+                history_size=replay_metadata.replay_history_size,
+                replay_work_items=replay_work_items,
+                n_writes=replay_n_writes,
+                use_qk_l2norm_in_kernel=True,
+                packed_qkv=packed_qkv,
+                use_all_layer_commit=True,
+                output=output_d,
+                config=dict(_CUTE_REPLAY_SM90_CONFIG, tpc=8 * (value.shape[2] // key.shape[2])),
+                replay_indices=replay_indices,
             )
         return fused_recurrent_gated_delta_rule_cached_replay_update(
             q=query,

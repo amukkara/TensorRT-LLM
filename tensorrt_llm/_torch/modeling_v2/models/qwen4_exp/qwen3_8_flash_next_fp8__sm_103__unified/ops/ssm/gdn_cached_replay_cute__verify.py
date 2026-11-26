@@ -3,12 +3,13 @@
 """GDN cached-replay verify step on warp tensor cores (CuTe DSL): the Triton
 `_cached_replay_kernel` (`fused_recurrent_gated_delta_rule_cached_replay_update`) at this
 checkpoint's geometry (K=V=128, history 16, bf16 state, T=1..8 new tokens) over H q/k heads and
-HV = 3 H value heads (`GEOMETRIES`, compile-time parameters of `_Replay`).
+HV = 3 H value heads, or HV = 2 H as Qwen3.6-35B-A3B has (`GEOMETRIES`, compile-time parameters
+of `_Replay`).
 
-A CTA serves one (request, q/k head, split): the q/k head's 384 state rows (3 v heads x 128, K
-innermost) are 24 m-tiles of 16 rows, `tpc` of them a CTA. Per m-tile a warp computes the state
-dots D[v, k_t] = h0[v, :] . k_t and D[v, q_t] = h0[v, :] . q_t on mma.sync m16n8k16 (bf16 in,
-fp32 out), and the history term as one more MMA with the [16 x 2T] coefficients rounded to bf16
+A CTA serves one (request, q/k head, split): the q/k head's GRP x 128 state rows (GRP = HV / H
+v heads, K innermost) are 8 GRP m-tiles of 16 rows, `tpc` of them a CTA. Per m-tile a warp
+computes the state dots D[v, k_t] = h0[v, :] . k_t and D[v, q_t] = h0[v, :] . q_t on mma.sync
+m16n8k16 (bf16 in, fp32 out), and the history term as one more MMA with the [16 x 2T] coefficients rounded to bf16
 as the Triton kernel rounds them; the T x T forward substitution runs per state row on CUDA
 cores. With `commit`, a row whose history wraps (`p + T > 16`) writes the advanced checkpoint over
 the tile it just used (u split into bf16 hi and lo, as the Triton commit does).
@@ -37,12 +38,10 @@ from cutlass.cutlass_dsl import dsl_user_op
 from tensorrt_llm._torch.modeling_v2.catalog._op import Arch, Cell, OpWrapper
 
 K, V, HIST = 128, 128, 16
-#: Value heads a q/k head serves.
-GRP = 3
 #: `(q/k heads, value heads)` compiled for: a whole layer (tp1, attention DP), a tp2/tep2 and a
-#: tp4/tep4 rank.
-GEOMETRIES = ((16, 48), (8, 24), (4, 12))
-TILES = GRP * (V // 16)  # m-tiles of one (request, q/k head)
+#: tp4/tep4 rank of this checkpoint (3 value heads a q/k head), and the 2-value-head layers of
+#: Qwen3.6-35B-A3B at tp1, tp2 and tp4.
+GEOMETRIES = ((16, 48), (8, 24), (4, 12), (16, 32), (8, 16), (4, 8))
 PU = 272  # shared row pitch (bytes) of 128-element bf16 rows read by ldmatrix (conflict-free)
 PK = 320  # shared row pitch of the history keys read as permuted 16-byte fragments
 WI_REPLAY_SLOT = 4  # a work item's replay-slot field, when it has one (`REPLAY_WORK_REPLAY_SLOT`)
@@ -986,21 +985,24 @@ class _Replay:
         self.norm_eps = float(norm_eps)
         assert not self.norm or (tpc == 8 and T <= warps), "the folded norm: one value head a CTA"
         assert (h, hv) in GEOMETRIES, (h, hv)
+        # value heads a q/k head serves, and the m-tiles of one (request, q/k head)
+        self.GRP = hv // h
+        self.TILES = self.GRP * (V // 16)
         # the verify conv folded in: a CTA computes its head's q / k and its value heads' v rows
         # from the projection, the conv pool and the taps; a value head belongs to one CTA
-        assert not fold or tpc in (8, 24), "the folded conv needs whole value heads a CTA"
+        assert not fold or tpc in (8, self.TILES), "the folded conv needs whole value heads a CTA"
         self.fold = bool(fold)
         if self.fold:
             qk_first = False
         self.H, self.HV = h, hv
-        assert tpc in (24, 12, 8, 4, 2, 1) and tpc % warps == 0
+        assert tpc in ((24, 12) if self.GRP == 3 else (16,)) + (8, 4, 2, 1) and tpc % warps == 0
         self.T = T
         self.TP = 4 if T <= 4 else 8
         self.NT = self.TP // 4
         self.tpc, self.W = tpc, warps
         self.tpw = tpc // warps
-        self.S = TILES // tpc
-        self.nhv = 3 if tpc == 24 else (2 if tpc == 12 else 1)
+        self.S = self.TILES // tpc
+        self.nhv = tpc // 8 if tpc >= 16 else (2 if tpc == 12 else 1)
         self.commit, self.pdl = commit, pdl
         # pf = 0: every state tile by bulk copy as soon as the slot is known, none in registers
         self.ld, self.pf, self.minb = ld, max(0 if smem_tiles else 1, min(pf, self.tpw)), minb
@@ -1176,7 +1178,7 @@ class _Replay:
 
     def _tile_addr(self, h_ptr, slot64, h_ss, h, sp, warp, i, g, c):
         mt = sp * self.tpc + warp + self.W * i
-        hv = h * GRP + mt // 8
+        hv = h * self.GRP + mt // 8
         v0 = (mt % 8) * 16
         base = h_ptr + (slot64 * h_ss + cutlass.Int64(hv * V + v0) * K) * 2
         return base + cutlass.Int64(g * 256 + c * 16)
@@ -1469,7 +1471,7 @@ class _Replay:
                 _fence_mbar_init()
 
         hv_first = (sp * TPC) // 8
-        hv0 = h * GRP + hv_first
+        hv0 = h * self.GRP + hv_first
         gi = tidx - (32 * (W - 1) if W > 1 else 0)
         gpred = (gi >= 0) & (gi < NHV)
         if const_expr(self.qk_first):
@@ -1968,7 +1970,7 @@ class _Replay:
                 nw0 = zi
                 nw1 = zi
                 if warp < T:
-                    hvp = h * GRP + sp
+                    hvp = h * self.GRP + sp
                     rowp = n64 * T + cutlass.Int64(warp)
                     colp = cutlass.Int64(4 * lane)
                     zpre = _ldg2_i32(zn_ptr + (rowp * zn_st + cutlass.Int64(hvp * V) + colp) * 2)
@@ -2026,7 +2028,7 @@ class _Replay:
                                 )
                 mt = sp * TPC + warp + W * i
                 hvr = mt // 8
-                hv = h * GRP + hvr
+                hv = h * self.GRP + hvr
                 hl = hvr - hv_first
                 v0 = (mt % 8) * 16
 
@@ -2148,7 +2150,7 @@ class _Replay:
             if const_expr(self.norm):
                 cute.arch.sync_threads()
                 if warp < T:
-                    hvn = h * GRP + sp  # tpc 8: the CTA's value head
+                    hvn = h * self.GRP + sp  # tpc 8: the CTA's value head
                     row64 = n64 * T + cutlass.Int64(warp)
                     col = cutlass.Int64(4 * lane)
                     xw = _lds2_i32(s_on + (warp * V + 4 * lane) * 2)
@@ -2236,15 +2238,17 @@ def _kernel_kw(
     the int32 fields per work item, and `separate_replay_slots` says the history is addressed by
     replay slots of its own (`replay_indices`)."""
     cfg = dict(default_config(n, t, commit))
+    if cfg.get("tpc") == 24 and hv != 3 * h:
+        cfg["tpc"] = 8 * (hv // h)  # a whole q/k head a CTA
     if config:
         cfg.update(config)
     if fold:
-        if cfg.get("tpc") not in (8, 24):
+        if cfg.get("tpc") not in (8, 8 * (hv // h)):
             # small batches' mappings split a value head over CTAs: take the whole-head ones
             whole = (
                 dict(tpc=8, warps=4, pf=1, minb=5)
                 if n > 16
-                else dict(tpc=24, warps=8, pf=1, minb=2)
+                else dict(tpc=8 * (hv // h), warps=8, pf=1, minb=2)
             )
             cfg.update(whole)
             cfg.pop("early_acc", None)
