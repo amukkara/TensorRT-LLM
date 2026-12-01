@@ -6108,7 +6108,6 @@ class TestQwen3_5_35B_A3B(LlmapiAccuracyTestHarness):
 
 
 @pytest.mark.skip_less_device_memory(80000)
-@skip_pre_blackwell
 class TestQwen3_6_35B_A3B(LlmapiAccuracyTestHarness):
     MODEL_NAME = "Qwen/Qwen3.6-35B-A3B"
     MODEL_PATH = f"{llm_models_root()}/Qwen3.6-35B-A3B-NVFP4"
@@ -6205,6 +6204,64 @@ class TestQwen3_6_35B_A3B(LlmapiAccuracyTestHarness):
             task = GSM8K(self.MODEL_NAME)
             task.evaluate(llm,
                           extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
+
+    @skip_pre_hopper
+    def test_fp8_dflash2(self, mocker):
+        """GSM8K and acceptance length of the FP8 target with DFlash2.
+
+        The target has per-channel FP8 weights and per-token FP8 activations.
+        Batches up to 64 requests with chunked prefill and breakable prefill
+        CUDA graphs, so steps that mix context and generation requests run
+        the drafter's context store and generation path in the same step.
+        """
+        model_path = f"{llm_models_root()}/Qwen3.6-35B-A3B-FP8-dynamic"
+        dflash_model_path = f"{llm_models_root()}/Qwen3.6-35B-A3B-DFlash2"
+        if not os.path.exists(model_path) or not os.path.exists(
+                dflash_model_path):
+            pytest.skip("Qwen3.6-35B-A3B FP8 target or DFlash2 draft model "
+                        "directory does not exist")
+
+        max_num_tokens = 8192
+        kv_cache_config = KvCacheConfig(free_gpu_memory_fraction=0.8,
+                                        enable_block_reuse=False,
+                                        mamba_ssm_cache_dtype="bfloat16")
+        cuda_graph_config = CudaGraphConfig(
+            enable_padding=True, batch_sizes=[1, 2, 4, 8, 16, 24, 32, 48, 64])
+        spec_config = DFlashDecodingConfig(
+            max_draft_len=7,
+            speculative_model=dflash_model_path,
+            attention_backend="FA4" if get_sm_version() == 90 else "VANILLA")
+
+        with LLM(model_path,
+                 trust_remote_code=True,
+                 tensor_parallel_size=1,
+                 moe_expert_parallel_size=1,
+                 max_seq_len=4096,
+                 max_batch_size=64,
+                 max_num_tokens=max_num_tokens,
+                 enable_chunked_prefill=True,
+                 disable_mm_encoder=True,
+                 modeling_v2="off",
+                 prefill_cuda_graph_backend="breakable",
+                 prefill_capture_num_tokens=[
+                     256, 512, 1024, 2048, 3072, 4096, 6144, max_num_tokens
+                 ],
+                 kv_cache_config=kv_cache_config,
+                 cuda_graph_config=cuda_graph_config,
+                 speculative_config=spec_config,
+                 max_stats_len=-1,
+                 enable_iter_perf_stats=True) as llm:
+            assert llm.args.speculative_config.decoding_type == 'DFlash'
+            mocker.patch.object(GSM8K, "MAX_OUTPUT_LEN",
+                                self.GSM8K_MAX_OUTPUT_LEN)
+            task = GSM8K(self.MODEL_NAME)
+            task.evaluate(llm,
+                          extra_evaluator_kwargs=self.EXTRA_EVALUATOR_KWARGS)
+            acceptance_length = compute_acceptance_length(llm)
+            print(f"[AL] test_fp8_dflash2 acceptance_length = "
+                  f"{acceptance_length:.3f}")
+            assert_acceptance_length("TestQwen3_6_35B_A3B::test_fp8_dflash2",
+                                     acceptance_length)
 
 
 @skip_pre_blackwell
