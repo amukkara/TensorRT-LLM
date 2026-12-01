@@ -347,3 +347,6 @@ ModelingV2Glm53FlashNvfp4Sm10xTp4::mtp3:
   # gate is not self-referential; min_al is 95% of it.
   ref_al: 3.3897
   min_al: 3.2202
+TestQwen3_6_35B_A3B::test_fp8_dflash2:
+  ref_al: 5.597
+  min_al: 5.317
