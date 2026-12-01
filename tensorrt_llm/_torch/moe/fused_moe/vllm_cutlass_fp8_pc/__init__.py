@@ -215,6 +215,8 @@ def run_vllm_cutlass_fp8_per_channel_moe(
 
     a2 = torch.empty((num_rows, intermediate), dtype=torch.float8_e4m3fn, device=device)
     a2_scales = torch.empty((num_rows,), dtype=torch.float32, device=device)
+    # One row per program, one warp per 512 columns of the padded row, clamped to [2, 8] warps.
+    block_i = triton.next_power_of_2(intermediate)
     _swiglu_per_token_quant_fp8_kernel[(num_rows,)](
         ic1,
         a2,
@@ -225,9 +227,9 @@ def run_vllm_cutlass_fp8_per_channel_moe(
         float(swiglu_limit) if swiglu_limit is not None else 0.0,
         HAS_LIMIT=swiglu_limit is not None,
         CLAMP_AFTER_SILU=swiglu_clamp_after_silu,
-        BLOCK_I=triton.next_power_of_2(intermediate),
+        BLOCK_I=block_i,
         FP8_MAX=_FP8_E4M3_MAX,
-        num_warps=4,
+        num_warps=min(8, max(2, block_i // 512)),
     )
 
     ic2 = torch.empty((num_rows, hidden), dtype=torch.bfloat16, device=device)
