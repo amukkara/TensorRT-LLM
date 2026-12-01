@@ -22,12 +22,15 @@ try:
 except ImportError:
     _flashinfer_rope = None
 from ..distributed import AllReduce
+from ..modules.embedding import Embedding
+from ..modules.linear import Linear
 from ..modules.logits_processor import scale_and_soft_cap_logits
 from ..pyexecutor.config_utils import (
     _is_sliding_attention_layer,
     dspark_layer_window_size,
     get_layer_attention_window,
 )
+from ..speculative.dflash2_block_conv import dflash2_grouped_conv_fused
 from ..speculative.dflash_attention import (
     DFLASH_FOLDED_DECODE_LOWERING,
     DFlashTrtllmGenOps,
@@ -401,9 +404,19 @@ class DFlash2BlockConv(nn.Module):
     def _convolve(
         self, hidden_states: torch.Tensor, delta: torch.Tensor, side: int, block_size: int
     ) -> torch.Tensor:
-        return dflash2_grouped_conv(
-            hidden_states, delta, self.base_kernel[side], block_size, self.group_size
-        )
+        base_kernel = self.base_kernel[side]
+        if (
+            hidden_states.is_cuda
+            and hidden_states.dtype in (torch.bfloat16, torch.float16)
+            and delta.dtype == base_kernel.dtype == hidden_states.dtype
+            and hidden_states.stride(-1) == 1
+            and delta.stride(-1) == 1
+            and base_kernel.stride(-1) == 1
+        ):
+            return dflash2_grouped_conv_fused(
+                hidden_states, delta, base_kernel, block_size, self.group_size
+            )
+        return dflash2_grouped_conv(hidden_states, delta, base_kernel, block_size, self.group_size)
 
     def prepare(
         self, hidden_states: torch.Tensor, block_size: int
@@ -766,13 +779,9 @@ class DFlashForCausalLM(nn.Module):
             dspark_layer_window_size(self._use_swa, self._swa_window, layer_types, i)
             for i in range(num_draft_layers)
         ]
-        # A wrong resolution costs acceptance without raising, and the inputs
-        # come from three config fields, so log what was resolved.
-        logger.info(
-            f"DFlash draft attention windows: use_swa={self._use_swa}, "
-            f"swa_window_size={self._swa_window}, layer_types={layer_types}, "
-            f"window_size per layer: {self._layer_windows}"
-        )
+        # The effective per-layer attention (this override or the HF sliding
+        # window) is logged on first use by _resolve_block_attention.
+        self._block_attention: Optional[list[tuple[bool, tuple[int, int]]]] = None
 
         # DFlash 2 (https://inco.ai/blog/dflash2/) keeps the DFlash block decode
         # and adds per-sublayer convolutions plus a pairwise candidate selector.
@@ -814,6 +823,7 @@ class DFlashForCausalLM(nn.Module):
         self._fused_kv_weight = None
         self._fused_kv_bias = None
         self._k_norm_stacked = None
+        self._k_norm_rows = None
         self._k_norm_eps = None
         self._num_attn_layers = 0
         self._num_heads = 0
@@ -962,6 +972,74 @@ class DFlashForCausalLM(nn.Module):
 
         self._rope_initialized = True
 
+    def prewarm_decode_kernels(self, max_num_tokens: int, verify_batches: bool) -> int:
+        """Run every distinct linear layer of the drafter once at each row count
+        an eager generation pass gives it, so the GEMM kernels those counts pick
+        are loaded before serving; returns the number of GEMMs run.
+
+        The decode-kernel prewarm hook ``DecoderWarmup`` calls on every module
+        that defines it. A step that mixes context and generation requests runs
+        the drafter eagerly over ``block_size`` query rows per generation
+        request and its head over ``block_size - 1`` rows per request, for any
+        request count up to the maximum batch size. cuBLAS picks a kernel per
+        row count, and lazy module loading loads each on its first launch, which
+        waits for the queued GPU work to drain: in a serving step that stalls the
+        GPU for tens of milliseconds. Layers split over tensor-parallel ranks are
+        skipped, since their forward would enter a collective.
+        """
+        max_batch_size = getattr(self.model_config, "max_batch_size", None)
+        if not verify_batches or not max_batch_size or not self.block_size:
+            return 0
+        rows_per_request = {self.block_size, max(self.block_size - 1, 1)}
+        row_counts = sorted({r * n for r in rows_per_request for n in range(1, max_batch_size + 1)})
+        row_counts = [m for m in row_counts if m <= max_num_tokens]
+        seen = set()
+        run = 0
+        for module in self.modules():
+            # Embedding derives from Linear but takes token ids.
+            if not isinstance(module, (Linear, nn.Linear)) or isinstance(module, Embedding):
+                continue
+            if getattr(module, "tp_size", 1) > 1 or getattr(module, "weight", None) is None:
+                continue
+            dtype = getattr(module, "dtype", None) or module.weight.dtype
+            key = (
+                type(module),
+                module.in_features,
+                module.out_features,
+                dtype,
+                module.weight.dtype,
+                getattr(module, "bias", None) is not None,
+            )
+            if key in seen:
+                continue
+            seen.add(key)
+            x = torch.zeros(row_counts[-1], module.in_features, dtype=dtype, device="cuda")
+            for m in row_counts:
+                module(x[:m])
+            run += len(row_counts)
+        # The DFlash 2 selector scores candidate pairs with a batched matmul
+        # whose cuBLAS kernel depends on the batch count (requests x positions).
+        selector = getattr(self, "candidate_selector", None)
+        if selector is not None:
+            positions = max(self.block_size - 1, 1)
+            top_k = selector.top_k
+            hidden_size = selector.hidden_projection.in_features
+            for n in range(1, max_batch_size + 1):
+                selector(
+                    torch.zeros(n, positions, top_k, dtype=torch.long, device="cuda"),
+                    torch.zeros(n, positions, top_k, dtype=torch.float32, device="cuda"),
+                    torch.zeros(
+                        n,
+                        positions,
+                        hidden_size,
+                        dtype=selector.hidden_projection.weight.dtype,
+                        device="cuda",
+                    ),
+                    torch.zeros(n, dtype=torch.long, device="cuda"),
+                )
+            run += max_batch_size
+        return run
+
     def project_target_hidden(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Project captured target hidden states into the draft hidden space.
 
@@ -1035,6 +1113,20 @@ class DFlashForCausalLM(nn.Module):
             return logits
         return scale_and_soft_cap_logits(logits, self.logit_multiplier, self.logit_softcap)
 
+    def candidate_path_scores(
+        self,
+        candidate_ids: torch.Tensor,
+        unary_logits: torch.Tensor,
+        block_hidden_states: torch.Tensor,
+        anchor_token_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        """``[B, K, top_k]`` scores of each position's candidates under the predecessor the
+        selector's walk settled on; the arguments are :meth:`select_candidate_path`'s."""
+        edge_scores = self.candidate_selector(
+            candidate_ids, unary_logits, block_hidden_states, anchor_token_ids
+        )
+        return dflash2_walk_candidate_paths(candidate_ids, edge_scores)
+
     def select_candidate_path(
         self,
         block_logits: torch.Tensor,
@@ -1058,10 +1150,9 @@ class DFlashForCausalLM(nn.Module):
                 positions, after the drafter's final norm.
             anchor_token_ids: ``[B]`` last accepted token per request.
         """
-        edge_scores = self.candidate_selector(
+        realized_scores = self.candidate_path_scores(
             candidate_ids, unary_logits, block_hidden_states, anchor_token_ids
         )
-        realized_scores = dflash2_walk_candidate_paths(candidate_ids, edge_scores)
         block_logits.fill_(float("-inf"))
         block_logits.scatter_(-1, candidate_ids, realized_scores.to(block_logits.dtype))
         return block_logits
@@ -1335,17 +1426,20 @@ class DFlashForCausalLM(nn.Module):
             projected_hidden = projected_hidden.to(weight_dtype)
 
         kv_flat = F.linear(projected_hidden, self._fused_kv_weight, self._fused_kv_bias)
-        # Per-layer layout [L0_K|L0_V|L1_K|L1_V|...] keeps K and V contiguous
-        # after the select() splits — no extra copy required.
+        # Per-layer layout [L0_K|L0_V|L1_K|L1_V|...]. V stays a strided view of
+        # kv_flat: its consumers (the paged append, in-place masking, index
+        # assignment) need only the head dim contiguous.
         kv = kv_flat.view(N, L, 2, nkv, hd)
-        k = kv[:, :, 0].contiguous()
-        v = kv[:, :, 1].contiguous()
+        v = kv[:, :, 1]
 
         if self._k_norm_stacked is not None:
-            # Fuse L per-layer RMSNorms into one. k is [N, L, nkv, hd];
-            # each layer has its own weight ([L, hd]) but shares eps.
-            k = F.rms_norm(k, (hd,), eps=self._k_norm_eps)
-            k = k * self._k_norm_stacked.view(1, L, 1, hd)
+            # Fuse L per-layer RMSNorms into one; the norm writes a new
+            # contiguous [N, L, nkv, hd] K. Each layer has its own weight but
+            # shares eps; the weight is applied as one [L * nkv * hd] row.
+            k = F.rms_norm(kv[:, :, 0], (hd,), eps=self._k_norm_eps)
+            k.view(N, L * nkv * hd).mul_(self._k_norm_rows)
+        else:
+            k = kv[:, :, 0].contiguous()
 
         self._fused_rope_inplace(k.view(N * L, nkv * hd), positions, N, L)
         return k, v
@@ -1491,9 +1585,16 @@ class DFlashForCausalLM(nn.Module):
                 f"variance_epsilon; got {sorted(eps_set)}."
             )
             self._k_norm_stacked = torch.stack([a.k_norm.weight.data for a in layers_attn])
+            self._k_norm_rows = (
+                self._k_norm_stacked.view(len(layers_attn), 1, head_dim)
+                .expand(-1, num_kv_heads, -1)
+                .reshape(-1)
+                .contiguous()
+            )
             self._k_norm_eps = eps
         else:
             self._k_norm_stacked = None
+            self._k_norm_rows = None
             self._k_norm_eps = None
         self._num_attn_layers = len(layers_attn)
         self._num_heads = num_heads
@@ -1605,13 +1706,35 @@ class DFlashForCausalLM(nn.Module):
         return True, (sliding_window - 1, 0)
 
     def _resolve_block_attention(self, layer_idx: int) -> tuple[bool, tuple[int, int]]:
-        causal, window_size = self._get_attention_mask_args(layer_idx)
-        swa_window = (
-            self._layer_windows[layer_idx] if layer_idx < len(self._layer_windows) else (-1, -1)
-        )
-        if swa_window != (-1, -1):
-            window_size = swa_window
-        return causal, window_size
+        """(causal, flash-attn window_size) of one draft layer's block attention.
+
+        Resolved for every layer on first use, after subclass constructors have
+        set their attention flags. A wrong resolution costs acceptance without
+        raising, and its inputs come from several config fields, so the result
+        is logged.
+        """
+        resolved = getattr(self, "_block_attention", None)
+        if resolved is None:
+            num_layers = getattr(self.config, "num_hidden_layers", None)
+            if num_layers is None:
+                num_layers = len(self.model.layers)
+            resolved = []
+            for i in range(num_layers):
+                causal, window = self._get_attention_mask_args(i)
+                # A DSpark-style window (self._layer_windows) overrides the HF one.
+                swa_window = self._layer_windows[i] if i < len(self._layer_windows) else (-1, -1)
+                if swa_window != (-1, -1):
+                    window = swa_window
+                resolved.append((causal, window))
+            self._block_attention = resolved
+            logger.info(
+                "DFlash draft block attention per layer (causal, window_size): "
+                f"{resolved}; use_swa={getattr(self, '_use_swa', None)}, "
+                f"swa_window_size={getattr(self, '_swa_window', None)}, "
+                f"sliding_window={getattr(self.config, 'sliding_window', None)}, "
+                f"layer_types={getattr(self.config, 'layer_types', None)}"
+            )
+        return resolved[layer_idx]
 
     def validate_block_attention_windows(self) -> list[str]:
         """Report how the TRTLLM block decode serves each draft layer's mask.
@@ -2064,13 +2187,10 @@ class DFlashForCausalLM(nn.Module):
                     )
             elif self.dflash_attention_backend == "FA4":
                 layer_cache = ctx_kv_cache[layer_idx]
+                # The append reads strided K / V rows, e.g. views into the fused qkv output.
                 paged_append(
-                    append_key=k_noise_bshd.reshape(
-                        -1, num_kv_heads_per_rank, head_dim
-                    ).contiguous(),
-                    append_value=v_noise_bshd.reshape(
-                        -1, num_kv_heads_per_rank, head_dim
-                    ).contiguous(),
+                    append_key=k_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim),
+                    append_value=v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim),
                     batch_indices=append_batch_indices,
                     positions=append_positions,
                     paged_kv_cache=layer_cache,

@@ -221,16 +221,23 @@ def _paged_worker(draft_len, page_size, max_blocks, num_slots, layers, head_dim,
 
 
 @pytest.mark.parametrize("based", [False, True], ids=["no_base", "based"])
-@pytest.mark.parametrize("draft_len", [3, 7])
-def test_paged_latent_prepare_matches_eager(draft_len: int, based: bool) -> None:
+@pytest.mark.parametrize(
+    "draft_len, runtime_draft_len", [(3, 3), (7, 7), (7, 4)], ids=["k3", "k7", "k7_verify5"]
+)
+def test_paged_latent_prepare_matches_eager(
+    draft_len: int, runtime_draft_len: int, based: bool
+) -> None:
     """The fused generation-step preparation matches the eager one, including
     the read view rebased past each slot's base pages: the advertised context,
-    the rebased block-table rows and the block placement."""
+    the rebased block-table rows and the block placement. A step whose
+    ``draft_len_schedule`` entry is below ``max_draft_len`` runs
+    ``runtime_draft_len + 1`` target tokens per request; the drafted block
+    keeps the full width."""
     vocab, hidden, features, layers, head_dim = 100, 64, 128, 3, 96
     page_size, max_blocks, num_slots, max_ctx = 16, 6, 10, 70
     num_ctx_reqs, num_gens = 1, 6
     batch = num_ctx_reqs + num_gens
-    width = draft_len + 1
+    width = runtime_draft_len + 1
     gen = torch.Generator(device="cuda").manual_seed(draft_len)
     worker, storage = _paged_worker(
         draft_len, page_size, max_blocks, num_slots, layers, head_dim, max_ctx, gen
@@ -250,14 +257,14 @@ def test_paged_latent_prepare_matches_eager(draft_len: int, based: bool) -> None
         worker._ctx_base_pages[:5] = torch.tensor([0, 1, 1, 1, 2], device="cuda")
     num_accepted = torch.tensor([1, 2, width, 3, 1, 2, 1], dtype=torch.int32, device="cuda")
     accepted = torch.randint(
-        0, vocab, (batch, width), dtype=torch.int32, device="cuda", generator=gen
+        0, vocab, (batch, draft_len + 1), dtype=torch.int32, device="cuda", generator=gen
     )
     num_ctx_tokens = 5
     captured = torch.randn(
         num_ctx_tokens + num_gens * width + 4, features, device="cuda", generator=gen
     )
     spec_metadata = SimpleNamespace(
-        runtime_draft_len=draft_len,
+        runtime_draft_len=runtime_draft_len,
         hidden_size=0,
         captured_hidden_states=captured,
         get_hidden_states=lambda n: captured[:n],
@@ -303,6 +310,7 @@ def test_paged_latent_prepare_matches_eager(draft_len: int, based: bool) -> None
     assert torch.equal(fused_len, eager_len)
     assert torch.equal(fused_md._seq_lens_cuda, eager_md._seq_lens_cuda)
     assert torch.equal(fused_md._seq_lens, eager_md._seq_lens)
+    assert bool((eager_md._seq_lens[num_ctx_reqs:] == width).all())
     # Tokens whose column is clamped into a short allocation share a
     # destination, and which of them lands last is unordered in both paths;
     # every other pool entry must match bit for bit.

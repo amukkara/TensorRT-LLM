@@ -148,12 +148,18 @@ def test_refresh_ctx_block_tables_preserves_layer_offsets_and_source(
     assert torch.equal(other_source, torch.full_like(other_source, 123))
 
 
+@pytest.mark.parametrize("runtime_draft_len", [7, 4])
 @pytest.mark.parametrize("unified", [False, True])
-def test_unified_cache_keeps_strict_allocation_check_in_generation_prepare(unified: bool) -> None:
+def test_unified_cache_keeps_strict_allocation_check_in_generation_prepare(
+    unified: bool, runtime_draft_len: int
+) -> None:
+    """The fused preparation takes every runtime draft length (a
+    ``draft_len_schedule`` below ``max_draft_len`` included), but not a shared
+    allocation."""
     worker = _worker(unified=unified)
     worker._paged_latent_prepare = True
     worker.spec_config = SimpleNamespace(max_draft_len=7)
-    metadata = SimpleNamespace(runtime_draft_len=7, captured_hidden_states=object())
+    metadata = SimpleNamespace(runtime_draft_len=runtime_draft_len, captured_hidden_states=object())
 
     assert worker._fused_gen_prepare_applies(metadata) is not unified
 

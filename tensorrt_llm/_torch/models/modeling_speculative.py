@@ -1830,6 +1830,7 @@ def external_drafter_config_kwargs(model_config, spec_config) -> dict:
         mapping=model_config.mapping.mapping_for_full_rows(),
         spec_config=None,  # Avoid recursive spec-dec
         max_num_tokens=model_config.max_num_tokens,
+        max_batch_size=model_config.max_batch_size,
         moe_max_num_tokens=model_config.moe_max_num_tokens,
         use_cute_dsl_blockscaling_mm=model_config.use_cute_dsl_blockscaling_mm,
         # The user's value, NOT the engine's: py_executor_creator raises it past

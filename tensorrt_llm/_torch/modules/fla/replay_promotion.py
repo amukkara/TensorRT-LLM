@@ -7,7 +7,20 @@ import triton
 import triton.language as tl
 
 
-@triton.jit
+# The per-row vectors are the generation rows of whole-batch tensors, sliced
+# from row ``num_contexts`` (``update_mamba_states``), so their alignment follows
+# the batch, as ``num_gens`` does; neither is part of the compile key.
+@triton.jit(
+    do_not_specialize=["num_gens"],
+    do_not_specialize_on_alignment=[
+        "src_idx_ptr",
+        "accepted_position_source_ptr",
+        "num_accepted_tokens_ptr",
+        "blk_ptr",
+        "replay_idx_ptr",
+        "dummy_request_mask_ptr",
+    ],
+)
 def _promote_conv_and_advance_replay_kernel(
     src_ptr,
     dst_ptr,

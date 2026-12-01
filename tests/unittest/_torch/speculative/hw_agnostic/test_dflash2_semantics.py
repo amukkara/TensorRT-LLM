@@ -27,7 +27,14 @@ from tensorrt_llm._torch.models.modeling_dflash import (
     resolve_draft_logit_transform,
 )
 from tensorrt_llm._torch.modules.logits_processor import LogitsProcessor
-from tensorrt_llm._torch.speculative.dflash import DFlashWorker
+from tensorrt_llm._torch.speculative import vocab_top_k as triton_top_k
+from tensorrt_llm._torch.speculative.dflash import (
+    DFlashWorker,
+    _flashinfer_tie_break_top_k_supported,
+    best_candidate,
+    scatter_candidate_scores,
+    vocab_top_k,
+)
 from tensorrt_llm.llmapi.llm_args import is_dflash2_checkpoint
 
 # ---------------------------------------------------------------------------
@@ -453,6 +460,129 @@ def test_global_top_k_rejects_a_width_it_cannot_interpret():
             top_k=TOP_K,
             full_vocab=VOCAB,
         )
+
+
+def _top_k_logits(shape, dtype, columns=None) -> torch.Tensor:
+    """Ties, signed zeros and -inf; ``columns`` slices the rows out of a wider tensor."""
+    gen = torch.Generator(device="cuda").manual_seed(shape[-1])
+    width = shape[-1] if columns is None else columns
+    x = (torch.randn((*shape[:-1], width), device="cuda", generator=gen) * 2).round() / 2
+    x = torch.where(x.abs() < 0.5, torch.where(x > 0, 0.0, -0.0), x)
+    x[..., ::7] = float("-inf")
+    return x.to(dtype)[..., : shape[-1]]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs a CUDA GPU")
+@pytest.mark.parametrize(
+    "shape, k, dtype, columns",
+    [
+        ((308, 248320), 16, torch.bfloat16, 248320 + 128),  # C44's draft rows, strided rows
+        ((2, 7, 248320), 16, torch.float16, None),  # block logits [gens, K, vocab]
+        ((5, 151936), 3, torch.bfloat16, None),  # partial last sub-chunk, k not a power of two
+        ((3, 4096), 1, torch.bfloat16, None),
+    ],
+)
+def test_vocab_top_k_matches_a_stable_sort(shape, k, dtype, columns):
+    """16-bit logits take the Triton top-k: values descending, ties to the lower index, +0.0
+    above -0.0, bit for bit."""
+    logits = _top_k_logits(shape, dtype, columns)
+    assert triton_top_k.eligible(logits, k)
+    values, ids = vocab_top_k(logits, k)
+    bits = logits.contiguous().view(torch.int16).to(torch.int32)
+    key = torch.where(bits < 0, bits ^ 0x7FFF, bits)
+    ref_ids = torch.sort(key, dim=-1, descending=True, stable=True).indices[..., :k]
+    assert torch.equal(ids, ref_ids)
+    assert torch.equal(values, logits.gather(-1, ref_ids))
+
+
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or not _flashinfer_tie_break_top_k_supported(0),
+    reason="needs a GPU with FlashInfer's tie-break top-k (128 KiB of shared memory per SM)",
+)
+def test_vocab_top_k_matches_flashinfer():
+    """The kernel it replaces for 16-bit logits, bit for bit."""
+    from flashinfer.topk import TopKTieBreak, top_k
+
+    logits = _top_k_logits((308, 248320), torch.bfloat16)
+    values, ids = vocab_top_k(logits, 16)
+    fi_values, fi_ids = top_k(
+        logits, 16, sorted=True, deterministic=True, tie_break=TopKTieBreak.SMALL
+    )
+    assert torch.equal(ids, fi_ids.long())
+    assert torch.equal(values.view(torch.int16), fi_values.view(torch.int16))
+
+
+def _scored_candidates(case: str):
+    """Distinct candidate ids and their FP32 scores, with the edge cases argmax resolves."""
+    generator = torch.Generator().manual_seed(14)
+    candidate_ids = torch.stack(
+        [torch.randperm(VOCAB, generator=generator)[:TOP_K] for _ in range(B * K)]
+    ).view(B, K, TOP_K)
+    scores = torch.randn(B, K, TOP_K, generator=generator)
+    if case == "ties":
+        scores = scores.round()
+        scores[..., 1] = scores[..., 0] = scores.amax(-1)
+    elif case == "nan":
+        scores[0, 0, 2] = scores[1, 3, 0] = scores[1, 3, 3] = float("nan")
+    elif case == "neg_inf":
+        scores[0, 1] = float("-inf")
+        scores[2, 4, :2] = float("-inf")
+    elif case == "signed_zero":
+        scores[:] = -1.0
+        scores[..., 0] = -0.0
+        scores[..., 2] = 0.0
+    return candidate_ids, scores
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("case", ["random", "ties", "nan", "neg_inf", "signed_zero"])
+def test_best_candidate_is_the_argmax_of_the_scattered_rows(case):
+    """Greedy drafting reads the token off the candidates; it must be the token the
+    greedy sampler takes from the full-vocab rows, edge cases included."""
+    candidate_ids, scores = _scored_candidates(case)
+    block_logits = torch.empty(B, K, VOCAB, dtype=torch.float32)
+    expected = scatter_candidate_scores(candidate_ids, scores, block_logits).argmax(-1)
+    torch.testing.assert_close(best_candidate(candidate_ids, scores), expected)
+
+
+@pytest.mark.cpu_only
+@pytest.mark.parametrize("advanced", [False, True])
+def test_selector_drafts_match_the_sampled_full_vocab_rows(advanced):
+    """Greedy drafts skip the full-vocab rows and match the block sampler's argmax of them;
+    under rejection sampling the sampler still receives those rows."""
+    worker = _worker()
+    candidate_ids, scores = _scored_candidates("ties")
+    block_logits = torch.empty(B, K, VOCAB, dtype=torch.float32)
+    sampled = []
+
+    def sample(logits, *args, **kwargs):
+        sampled.append(logits.clone())
+        return logits.argmax(-1).to(torch.int32)
+
+    worker._refine_block_logits = lambda drafter, logits, inputs, meta: logits
+    worker._dflash2_selector_candidates = lambda *args: (candidate_ids, scores, block_logits)
+    worker.sample_draft_tokens = sample
+    drafter = SimpleNamespace(lilicorr=None, has_candidate_selector=True)
+    tokens, vocab = worker._sample_block_draft_tokens(
+        drafter,
+        torch.empty(B, K, VOCAB, dtype=torch.bfloat16),
+        torch.empty(B * K, HID),
+        {"first_prev_tokens": torch.zeros(B, dtype=torch.long)},
+        SimpleNamespace(wants_advanced_draft_sampling=advanced),
+        0,
+        B,
+    )
+
+    expected_rows = scatter_candidate_scores(
+        candidate_ids, scores, torch.empty(B, K, VOCAB, dtype=torch.float32)
+    )
+    assert vocab == VOCAB and tokens.dtype == torch.int32
+    torch.testing.assert_close(tokens, expected_rows.argmax(-1).to(torch.int32))
+    if advanced:
+        assert len(sampled) == 1
+        torch.testing.assert_close(sampled[0], expected_rows)
+    else:
+        assert not sampled
 
 
 def _bind_drafter(is_dflash2: bool, d2t):
