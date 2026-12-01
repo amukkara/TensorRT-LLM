@@ -836,6 +836,7 @@ class DFlashForCausalLM(nn.Module):
         self._fused_kv_weight = None
         self._fused_kv_bias = None
         self._k_norm_stacked = None
+        self._k_norm_rows = None
         self._k_norm_eps = None
         self._num_attn_layers = 0
         self._num_heads = 0
@@ -1527,17 +1528,20 @@ class DFlashForCausalLM(nn.Module):
             projected_hidden = projected_hidden.to(weight_dtype)
 
         kv_flat = F.linear(projected_hidden, self._fused_kv_weight, self._fused_kv_bias)
-        # Per-layer layout [L0_K|L0_V|L1_K|L1_V|...] keeps K and V contiguous
-        # after the select() splits — no extra copy required.
+        # Per-layer layout [L0_K|L0_V|L1_K|L1_V|...]. V stays a strided view of
+        # kv_flat: its consumers (the paged append, in-place masking, index
+        # assignment) need only the head dim contiguous.
         kv = kv_flat.view(N, L, 2, nkv, hd)
-        k = kv[:, :, 0].contiguous()
-        v = kv[:, :, 1].contiguous()
+        v = kv[:, :, 1]
 
         if self._k_norm_stacked is not None:
-            # Fuse L per-layer RMSNorms into one. k is [N, L, nkv, hd];
-            # each layer has its own weight ([L, hd]) but shares eps.
-            k = F.rms_norm(k, (hd,), eps=self._k_norm_eps)
-            k = k * self._k_norm_stacked.view(1, L, 1, hd)
+            # Fuse L per-layer RMSNorms into one; the norm writes a new
+            # contiguous [N, L, nkv, hd] K. Each layer has its own weight but
+            # shares eps; the weight is applied as one [L * nkv * hd] row.
+            k = F.rms_norm(kv[:, :, 0], (hd,), eps=self._k_norm_eps)
+            k.view(N, L * nkv * hd).mul_(self._k_norm_rows)
+        else:
+            k = kv[:, :, 0].contiguous()
 
         self._fused_rope_inplace(k.view(N * L, nkv * hd), positions, N, L)
         return k, v
@@ -1683,9 +1687,16 @@ class DFlashForCausalLM(nn.Module):
                 f"variance_epsilon; got {sorted(eps_set)}."
             )
             self._k_norm_stacked = torch.stack([a.k_norm.weight.data for a in layers_attn])
+            self._k_norm_rows = (
+                self._k_norm_stacked.view(len(layers_attn), 1, head_dim)
+                .expand(-1, num_kv_heads, -1)
+                .reshape(-1)
+                .contiguous()
+            )
             self._k_norm_eps = eps
         else:
             self._k_norm_stacked = None
+            self._k_norm_rows = None
             self._k_norm_eps = None
         self._num_attn_layers = len(layers_attn)
         self._num_heads = num_heads

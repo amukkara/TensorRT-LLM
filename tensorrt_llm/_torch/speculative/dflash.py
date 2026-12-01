@@ -2060,10 +2060,12 @@ class DFlashWorker(SpecWorkerBase):
         rows_i32 = rows.to(torch.int32)
         positions_i32 = positions.to(torch.int32)
         kv_indices, kv_indptr = self._ctx_paged_index_args()
+        # The append takes strided [N, nkv, hd] rows (only hd must be contiguous),
+        # so each layer is passed as a view of the [N, L, nkv, hd] K/V.
         for layer_idx in range(k.size(1)):
             append_paged_kv_cache(
-                append_key=k[:, layer_idx].contiguous(),
-                append_value=v[:, layer_idx].contiguous(),
+                append_key=k[:, layer_idx],
+                append_value=v[:, layer_idx],
                 batch_indices=rows_i32,
                 positions=positions_i32,
                 paged_kv_cache=self._ctx_kv_buf[layer_idx],
