@@ -25,6 +25,9 @@ to ``kv_len - q_len + j``. Three launches:
 * ``_merge_kernel`` joins a request's splits by their base-2 log-sum-exp, one program per few
   query rows.
 
+On SM90 with an FP8 pool at the geometry ``gqa_verify_cute`` is compiled for, its split and merge
+replace the last two (see ``gqa_verify_cute.supported``).
+
 Splits are balanced by length: the batch's KV pages are cut into chunks of one size, about
 ``target`` of them per KV head, and a request gets as many splits as its pages fill chunks, so a
 long request no longer sets the kernel's tail. Each program finds its request and chunk from
@@ -51,6 +54,7 @@ import triton.language as tl
 
 from tensorrt_llm._torch.flashinfer_utils import get_env_enable_pdl
 
+from . import gqa_verify_cute
 from .pdl import gdc_wait_with_memory_clobber
 
 LOG2E = 1.4426950408889634
@@ -362,9 +366,10 @@ def gqa_verify_attention(
     num_kv_heads: int,
     sm_scale: float,
     splits: int,
-    workspace: tuple,
+    workspace: Optional[tuple],
     kv_scale_orig_quant: Optional[torch.Tensor] = None,
     kv_scale_quant_orig: Optional[torch.Tensor] = None,
+    cute_workspace: Optional[tuple] = None,
 ) -> None:
     """Append the step's K / V and attend every request's cache.
 
@@ -377,12 +382,16 @@ def gqa_verify_attention(
         block_offsets: [rows, max_blocks] block-offset entries of the requests' K pages; a pool
             page is ``entry // offset_div``.
         kv_lens: [rows] int32 device KV lengths including the step's ``q_len`` tokens.
-        splits: ``num_splits(rows, num_kv_heads, device)``.
-        workspace: ``allocate_workspace(n, m, head_dim, ...)`` with ``n >= num_kv_heads * splits``.
+        splits: ``num_splits(rows, num_kv_heads, device)`` (unused with ``cute_workspace``).
+        workspace: ``allocate_workspace(n, m, head_dim, ...)`` with ``n >= num_kv_heads * splits``
+            (unused with ``cute_workspace``).
         kv_scale_orig_quant: [1] float32 device scale K / V are multiplied by before the FP8 store;
             required with an FP8 pool.
         kv_scale_quant_orig: [1] float32 device scale an FP8 pool entry is multiplied by to recover
             K / V; required with an FP8 pool.
+        cute_workspace: ``gqa_verify_cute.allocate_workspace(n, ...)`` with
+            ``n >= gqa_verify_cute.num_parts(rows, ...)``: attend with ``gqa_verify_cute``'s split and
+            merge, which must support the step (``gqa_verify_cute.supported``).
     """
     kv_fp8 = pool.dtype == torch.float8_e4m3fn
     if kv_fp8 and (kv_scale_orig_quant is None or kv_scale_quant_orig is None):
@@ -406,6 +415,12 @@ def gqa_verify_attention(
         BLOCK_KV_HEADS=triton.next_power_of_2(num_kv_heads), TOKENS_PER_BLOCK=tokens_per_block,
         KV_FP8=kv_fp8, **pdl,
     )  # fmt: skip
+    if cute_workspace is not None:
+        gqa_verify_cute.split_merge(
+            qkv, out, pool, block_offsets, kv_lens, kv_scale_quant_orig, sm_scale, cute_workspace,
+            bool(pdl),
+        )  # fmt: skip
+        return
     o_part, lse_part = workspace
     sm_major = _sm_major(qkv.device.index or 0)
     # The split layout depends on block_n, so the merge must use the split kernel's.
