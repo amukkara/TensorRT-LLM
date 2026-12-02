@@ -1047,6 +1047,13 @@ class DFlashWorker(SpecWorkerBase):
         self._ctx_page_size = 32
         self._ctx_pages_per_slot = 0
         self._ctx_paged_append = None
+        # FP8 private context arena (FA4 backend on SM90, TRTLLM_DFLASH_FP8_CTX_CACHE=1): the drafter attends it
+        # with dflash_fp8_attention; _ctx_act_dtype is the dtype the context K / V are computed in, and the arena
+        # holds them times 1 / _ctx_kv_scale.
+        self._ctx_fp8 = False
+        self._ctx_act_dtype = None
+        self._ctx_kv_scale = None
+        self._ctx_kv_inv_scale = None
         # True only when the drafter reads the draft KV cache manager's pool
         # AND that manager joins the target's reuse protocol, which is what
         # makes a reused prefix's drafter K/V still addressable. Set in
@@ -1634,6 +1641,7 @@ class DFlashWorker(SpecWorkerBase):
             )
 
         dtype = dflash_context_dtype(draft_model)
+        self._ctx_act_dtype = dtype
 
         # Real requests draw slots 0..num_req_slots-1; the next slot is a
         # scratch slot for padding/unknown dummies, so dummy writes can't
@@ -1725,6 +1733,29 @@ class DFlashWorker(SpecWorkerBase):
                 )
             elif self._dflash_attention_backend == "FA4":
                 validate_dflash_fa4_runtime(dtype=dtype, head_dim=hd)
+                if os.environ.get("TRTLLM_DFLASH_FP8_CTX_CACHE", "0") == "1":
+                    from . import dflash_fp8_attention
+
+                    if kv_factor == 2 and dflash_fp8_attention.supported(
+                        nh, nkv, hd, self._compute_block_size, page_size
+                    ):
+                        self._ctx_fp8 = True
+                        scale = float(os.environ.get("TRTLLM_DFLASH_FP8_CTX_SCALE", "1.0"))
+                        self._ctx_kv_scale = torch.full(
+                            (1,), scale, dtype=torch.float32, device="cuda"
+                        )
+                        self._ctx_kv_inv_scale = torch.full(
+                            (1,), 1.0 / scale, dtype=torch.float32, device="cuda"
+                        )
+                        draft_model._dflash_fp8_ctx_scale = self._ctx_kv_scale
+                        draft_model._dflash_fp8_ctx_inv_scale = self._ctx_kv_inv_scale
+                        logger.info(f"DFlash: FP8 drafter context cache, scale {scale}")
+                    else:
+                        logger.warning(
+                            "DFlash: TRTLLM_DFLASH_FP8_CTX_CACHE=1 ignored: the FP8 drafter attention does not "
+                            f"take heads {nh}/{nkv}, head_dim {hd}, block {self._compute_block_size}, page "
+                            f"{page_size}, kv_factor {kv_factor}."
+                        )
             # Settle the block table before committing to the pool: it is the
             # last thing that can rule the pool out, and falling back after
             # taking the pool branch would leave no buffer allocated at all.
@@ -1739,12 +1770,13 @@ class DFlashWorker(SpecWorkerBase):
                 # takes its pages from the manager one iteration at a time.
                 self._ctx_pages_per_slot = (capacity + page_size - 1) // page_size
                 total_pages = num_slots * self._ctx_pages_per_slot
-                self._check_ctx_arena_fits(capacity, num_slots, L, nkv, hd, dtype, kv_factor)
+                arena_dtype = torch.float8_e4m3fn if self._ctx_fp8 else dtype
+                self._check_ctx_arena_fits(capacity, num_slots, L, nkv, hd, arena_dtype, kv_factor)
                 # HND layout consumed by both FlashInfer's paged append and the
                 # TRTLLM-Gen launcher: [L, pages, K/V, Hkv, page, D].
                 self._ctx_kv_buf = torch.zeros(
                     (L, total_pages, kv_factor, nkv, page_size, hd),
-                    dtype=dtype,
+                    dtype=arena_dtype,
                     device="cuda",
                 )
                 self._ctx_page_table = torch.arange(
@@ -2081,6 +2113,27 @@ class DFlashWorker(SpecWorkerBase):
             offsets = positions.long() % page_size
             for layer_idx in range(k.size(1)):
                 self._ctx_kv_buf[layer_idx][pages, 0, 0, offsets] = k[:, layer_idx, 0]
+            return
+        if self._ctx_fp8:
+            from .dflash_fp8_attention import append_fp8
+
+            table = (
+                self._ctx_block_tables
+                if self._ctx_block_tables is not None
+                else self._ctx_page_table
+            )
+            rows_i32 = rows.to(torch.int32)
+            positions_i32 = positions.to(torch.int32)
+            for layer_idx in range(k.size(1)):
+                append_fp8(
+                    k[:, layer_idx],
+                    v[:, layer_idx],
+                    rows_i32,
+                    positions_i32,
+                    table,
+                    self._ctx_kv_buf[layer_idx],
+                    self._ctx_kv_inv_scale,
+                )
             return
         append_paged_kv_cache = self._get_ctx_paged_append()
 
@@ -2421,7 +2474,11 @@ class DFlashWorker(SpecWorkerBase):
         """
         device = ctx_proj.device
         num_rows = ctx_proj.shape[0]
-        cache_dtype = self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
+        cache_dtype = (
+            self._ctx_act_dtype
+            if self._ctx_fp8
+            else (self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype)
+        )
         positions = torch.zeros(num_rows, dtype=torch.long, device=device)
         if gen_rows is not None:
             gen_start, gen_positions = gen_rows
@@ -3227,7 +3284,9 @@ class DFlashWorker(SpecWorkerBase):
                 # Fast path: store the pre-projected/pre-RoPE'd K/V.
                 # dflash_forward reads these directly via cache_batch_idx.
                 cache_dtype = (
-                    self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype
+                    self._ctx_act_dtype
+                    if self._ctx_fp8
+                    else (self._ctx_kv_buf[0].dtype if self._ctx_paged else self._ctx_k_buf.dtype)
                 )
                 if step_rows is not None:
                     k_new = step_rows[1][gen_start:gen_end]
