@@ -61,7 +61,7 @@ from tensorrt_llm._torch.utils import get_model_extra_attrs
 from tensorrt_llm.functional import RopeEmbeddingUtils
 from tensorrt_llm.quantization.mode import QuantAlgo
 
-from ..kernels import gdn_replay_cute
+from ..kernels import gdn_replay_cute, gqa_verify_cute
 from ..kernels.attn_prologue import (
     fused_qkv_gemma_rmsnorm_rope_gate,
     fused_sigmoid_mul_fp8_per_token,
@@ -227,6 +227,7 @@ class Qwen36Sm90Core(DecoderModel):
         self._step = (None, None)
         self._pools: dict = {}
         self._gqa_workspace = None
+        self._gqa_cute_workspace = None
         self._gdn_workspace = None
 
     def post_load_weights(self) -> None:
@@ -369,10 +370,13 @@ class Qwen36Sm90Core(DecoderModel):
             and md.is_spec_decoding_enabled
             and md.use_spec_decoding
             and q_len * rows == n - ct
-            and gqa_verify.shape_supported(q_len, nq, nkv, d)
         )
         if verify:
             pool, pool_index, offset_div = self._pool(md.kv_cache_manager, i)
+            cute = gqa_verify_cute.supported(pool, q_len, nq, nkv, offset_div, rows)
+            # the Triton split takes power-of-two query rows only; the CuTe split any width up to 8
+            verify = cute or gqa_verify.shape_supported(q_len, nq, nkv, d)
+        if verify:
             splits = gqa_verify.num_splits(rows, nkv, qkv.device)
             gqa_verify.gqa_verify_attention(
                 qkv[ct:n],
@@ -386,9 +390,10 @@ class Qwen36Sm90Core(DecoderModel):
                 nkv,
                 1.0 / math.sqrt(d),
                 splits,
-                self._gqa_ws(nkv * splits, q_len * (nq // nkv), qkv.device),
+                None if cute else self._gqa_ws(nkv * splits, q_len * (nq // nkv), qkv.device),
                 self.kv_scale,
                 self.kv_scale,
+                cute_workspace=self._gqa_cute_ws(rows, qkv.device) if cute else None,
             )
             if c == 0:
                 return
@@ -427,6 +432,17 @@ class Qwen36Sm90Core(DecoderModel):
             ws = self._gqa_workspace = gqa_verify.allocate_workspace(
                 capacity, m, self.cfg.head_dim, device
             )
+        return ws
+
+    def _gqa_cute_ws(self, rows: int, device):
+        need = gqa_verify_cute.num_parts(rows, device)
+        ws = self._gqa_cute_workspace
+        if ws is None or ws[0].shape[0] < need:
+            assert not torch.cuda.is_current_stream_capturing(), (
+                "GQA verify workspace grown during capture"
+            )
+            capacity = max(need, gqa_verify_cute.num_parts(gqa_verify_cute.MAX_ROWS_POW2, device))
+            ws = self._gqa_cute_workspace = gqa_verify_cute.allocate_workspace(capacity, device)
         return ws
 
     # Gated DeltaNet --------------------------------------------------------------------------------------------
