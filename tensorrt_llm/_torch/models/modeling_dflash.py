@@ -1925,13 +1925,22 @@ class DFlashForCausalLM(nn.Module):
             [B * block_size, hidden_size]
         """
         is_paged = self.dflash_attention_backend in ("TRTLLM", "FA4")
+        fp8_ctx = False
         if is_paged:
             if ctx_kv_cache is None or ctx_page_table is None:
                 raise RuntimeError(
                     f"DFlash {self.dflash_attention_backend} requires a paged "
                     "context cache and page table."
                 )
-            if any(cache.dtype != noise_embedding.dtype for cache in ctx_kv_cache):
+            fp8_ctx = getattr(self, "_dflash_fp8_ctx_scale", None) is not None
+            if fp8_ctx and (
+                self.dflash_attention_backend != "FA4"
+                or any(cache.dtype != torch.float8_e4m3fn for cache in ctx_kv_cache)
+            ):
+                raise ValueError(
+                    "The DFlash FP8 context cache needs the FA4 backend and an FP8 arena."
+                )
+            if not fp8_ctx and any(cache.dtype != noise_embedding.dtype for cache in ctx_kv_cache):
                 raise ValueError(
                     "DFlash paged KV cache must use the draft activation dtype; "
                     "quantized context-cache writes are not supported."
@@ -2185,6 +2194,51 @@ class DFlashForCausalLM(nn.Module):
                         self._dflash_trtllm_gen_counters,
                         out_flat,
                     )
+            elif fp8_ctx:
+                # FP8 context cache: quantizing append, then the SM90 CuTe split kernel and merge.
+                from ..speculative import dflash_fp8_attention
+
+                layer_cache = ctx_kv_cache[layer_idx]
+                window_left, window_right = window_size
+                if causal or (0 <= window_right < block_size - 1):
+                    raise ValueError(
+                        f"DFlash FP8 drafter attention needs non-causal block attention, got causal={causal}, "
+                        f"window={window_size}."
+                    )
+                dflash_fp8_attention.append_fp8(
+                    k_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim),
+                    v_noise_bshd.reshape(-1, num_kv_heads_per_rank, head_dim),
+                    append_batch_indices,
+                    append_positions,
+                    block_tables,
+                    layer_cache,
+                    self._dflash_fp8_ctx_inv_scale,
+                )
+                workspace = getattr(self, "_dflash_fp8_workspace", None)
+                if workspace is None:
+                    workspace = dflash_fp8_attention.allocate_workspace(
+                        dflash_fp8_attention.MAX_ROWS, hidden_states.device
+                    )
+                    self._dflash_fp8_workspace = workspace
+                out = torch.empty(
+                    B,
+                    block_size,
+                    num_heads_per_rank,
+                    head_dim,
+                    dtype=Q_bshd.dtype,
+                    device=Q_bshd.device,
+                )
+                dflash_fp8_attention.attend(
+                    Q_bshd,
+                    out,
+                    layer_cache,
+                    block_tables,
+                    seq_lens_after,
+                    self._dflash_fp8_ctx_scale,
+                    window_left + 1 if window_left >= 0 else 0,
+                    workspace,
+                    sm_scale=head_dim**-0.5,
+                )
             elif self.dflash_attention_backend == "FA4":
                 layer_cache = ctx_kv_cache[layer_idx]
                 # The append reads strided K / V rows, e.g. views into the fused qkv output.
