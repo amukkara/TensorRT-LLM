@@ -1732,11 +1732,18 @@ class DFlashWorker(SpecWorkerBase):
                     ),
                 )
             elif self._dflash_attention_backend == "FA4":
-                validate_dflash_fa4_runtime(dtype=dtype, head_dim=hd)
-                if os.environ.get("TRTLLM_DFLASH_FP8_CTX_CACHE", "0") == "1":
-                    from . import dflash_fp8_attention
+                fp8_requested = os.environ.get("TRTLLM_DFLASH_FP8_CTX_CACHE", "0") == "1"
+                # On SM12x the FA4 backend serves only the FP8 context cache, attended by the SM12x CuTe kernels.
+                sm12x = torch.cuda.get_device_capability()[0] == 12
+                if not (sm12x and fp8_requested):
+                    validate_dflash_fa4_runtime(dtype=dtype, head_dim=hd)
+                if fp8_requested:
+                    from . import dflash_fp8_attention, dflash_fp8_attention_sm120_mma
 
-                    if kv_factor == 2 and dflash_fp8_attention.supported(
+                    fp8_attention = (
+                        dflash_fp8_attention_sm120_mma if sm12x else dflash_fp8_attention
+                    )
+                    if kv_factor == 2 and fp8_attention.supported(
                         nh, nkv, hd, self._compute_block_size, page_size
                     ):
                         self._ctx_fp8 = True
@@ -1750,12 +1757,22 @@ class DFlashWorker(SpecWorkerBase):
                         draft_model._dflash_fp8_ctx_scale = self._ctx_kv_scale
                         draft_model._dflash_fp8_ctx_inv_scale = self._ctx_kv_inv_scale
                         logger.info(f"DFlash: FP8 drafter context cache, scale {scale}")
+                    elif sm12x:
+                        raise RuntimeError(
+                            "DFlash FA4 backend on SM12x serves only the FP8 context cache, which does not take "
+                            f"heads {nh}/{nkv}, head_dim {hd}, block {self._compute_block_size}, page {page_size}, "
+                            f"kv_factor {kv_factor}. Use attention_backend='VANILLA'."
+                        )
                     else:
                         logger.warning(
                             "DFlash: TRTLLM_DFLASH_FP8_CTX_CACHE=1 ignored: the FP8 drafter attention does not "
                             f"take heads {nh}/{nkv}, head_dim {hd}, block {self._compute_block_size}, page "
                             f"{page_size}, kv_factor {kv_factor}."
                         )
+                elif sm12x:
+                    validate_dflash_fa4_runtime(
+                        dtype=dtype, head_dim=hd
+                    )  # raises: FA4 is SM90-only
             # Settle the block table before committing to the pool: it is the
             # last thing that can rule the pool out, and falling back after
             # taking the pool branch would leave no buffer allocated at all.

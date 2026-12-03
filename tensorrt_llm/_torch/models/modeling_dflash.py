@@ -735,8 +735,10 @@ class DFlashForCausalLM(nn.Module):
         elif self.dflash_attention_backend == "TRTLLM":
             self._dflash_trtllm_gen_ops = get_dflash_trtllm_gen_ops()
         elif self.dflash_attention_backend == "FA4":
-            self._dflash_fa4_fwd = get_dflash_fa4_fwd()
-            self._dflash_paged_append = get_dflash_paged_append()
+            # On SM12x the FA4 backend serves only the FP8 context cache (its own append and SM12x kernels).
+            if torch.cuda.get_device_capability()[0] != 12:
+                self._dflash_fa4_fwd = get_dflash_fa4_fwd()
+                self._dflash_paged_append = get_dflash_paged_append()
         else:
             # Not the user's typo -- check_valid_attention_backend rejected
             # those above. This is a subclass that widened
@@ -2195,8 +2197,14 @@ class DFlashForCausalLM(nn.Module):
                         out_flat,
                     )
             elif fp8_ctx:
-                # FP8 context cache: quantizing append, then the SM90 CuTe split kernel and merge.
-                from ..speculative import dflash_fp8_attention
+                # FP8 context cache: quantizing append, then the split kernel and merge (CuTe on SM90 and SM12x).
+                from ..speculative import dflash_fp8_attention, dflash_fp8_attention_sm120_mma
+
+                fp8_attention = (
+                    dflash_fp8_attention_sm120_mma
+                    if torch.cuda.get_device_capability(hidden_states.device)[0] == 12
+                    else dflash_fp8_attention
+                )
 
                 layer_cache = ctx_kv_cache[layer_idx]
                 window_left, window_right = window_size
@@ -2216,8 +2224,8 @@ class DFlashForCausalLM(nn.Module):
                 )
                 workspace = getattr(self, "_dflash_fp8_workspace", None)
                 if workspace is None:
-                    workspace = dflash_fp8_attention.allocate_workspace(
-                        dflash_fp8_attention.MAX_ROWS, hidden_states.device
+                    workspace = fp8_attention.allocate_workspace(
+                        fp8_attention.MAX_ROWS, hidden_states.device
                     )
                     self._dflash_fp8_workspace = workspace
                 out = torch.empty(
@@ -2228,7 +2236,7 @@ class DFlashForCausalLM(nn.Module):
                     dtype=Q_bshd.dtype,
                     device=Q_bshd.device,
                 )
-                dflash_fp8_attention.attend(
+                fp8_attention.attend(
                     Q_bshd,
                     out,
                     layer_cache,

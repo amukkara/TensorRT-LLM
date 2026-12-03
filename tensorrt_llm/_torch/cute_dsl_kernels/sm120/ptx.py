@@ -220,6 +220,22 @@ def ldg_f32x2(gaddr, *, loc=None, ip=None):
 
 
 @dsl_user_op
+def transpose_bytes4x4(r0, r1, r2, r3, *, loc=None, ip=None):
+    """Four words (rows) of 4 bytes -> four words o[e] = (r0.e, r1.e, r2.e, r3.e), r0's byte lowest."""
+    res = _asm(
+        _struct(4, _ty.i32()),
+        [_ir(x, I32, loc, ip) for x in (r0, r1, r2, r3)],
+        "{ .reg .b32 a, b, c, d; prmt.b32 a, $4, $5, 0x5140; prmt.b32 b, $4, $5, 0x7362; "
+        "prmt.b32 c, $6, $7, 0x5140; prmt.b32 d, $6, $7, 0x7362; prmt.b32 $0, a, c, 0x5410; "
+        "prmt.b32 $1, a, c, 0x7632; prmt.b32 $2, b, d, 0x5410; prmt.b32 $3, b, d, 0x7632; }",
+        "=r,=r,=r,=r,r,r,r,r",
+        loc,
+        ip,
+    )
+    return _unpack(res, 4, I32, loc, ip)
+
+
+@dsl_user_op
 def fence_acq_rel_gpu(*, loc=None, ip=None):
     _asm(_ty.i32(), [], "{ fence.acq_rel.gpu; mov.u32 $0, 0; }", "=r", loc, ip, side=True)
 
