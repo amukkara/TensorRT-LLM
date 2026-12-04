@@ -4,9 +4,10 @@
 
 Every weight is declared (`declare`) in the layout its kernel reads, and filled from the checkpoint (`load`):
 
-* GDN: one BF16 input projection ``[q k v | z | b | a]``, with ``b`` and ``a`` at 32-byte-aligned rows (the replay
-  and the conv read them as row slices of one output); the conv weight squeezed to ``[conv_dim, width]``; ``A_log``
-  and ``dt_bias`` in FP32.
+* GDN: one FP8 input projection ``[q k v | z]`` and an FP8 ``out_proj``, each with FP32 per-row scales; ``b`` and
+  ``a`` in one BF16 projection ``[b | a]`` with ``a`` at a 32-byte-aligned row; the conv weight squeezed to
+  ``[conv_dim, width]``; ``A_log`` and ``dt_bias`` in FP32. A checkpoint that keeps these projections in BF16 is
+  quantized per output channel at load.
 * Attention: one FP8 ``[q_proj (per-head q / gate interleave) | k | v]`` weight with FP32 per-row scales.
 * MoE: the expert stacks ``w3_w1 [E, 2I, H]`` (up rows, then gate rows) and ``w2 [E, H, I]`` with FP32 per-row
   scales; the shared expert's ``[gate | up]`` and down projections, FP8 with FP32 per-row scales.
@@ -27,14 +28,19 @@ def _up(x: int) -> int:
     return -(-x // _ALIGN) * _ALIGN
 
 
-def gdn_columns(cfg) -> tuple[int, int, int, int]:
-    """``(conv_dim, b_col, a_col, rows)`` of the fused GDN input projection."""
+def gdn_columns(cfg) -> tuple[int, int, int]:
+    """``(conv_dim, value_dim, a_col)``: the ``[q k v | z]`` split and the ``a`` row of ``[b | a]``."""
     key_dim = cfg.linear_num_key_heads * cfg.linear_key_head_dim
     value_dim = cfg.linear_num_value_heads * cfg.linear_value_head_dim
-    conv_dim = 2 * key_dim + value_dim
-    b_col = _up(conv_dim + value_dim)
-    a_col = b_col + _up(cfg.linear_num_value_heads)
-    return conv_dim, b_col, a_col, a_col + _up(cfg.linear_num_value_heads)
+    return 2 * key_dim + value_dim, value_dim, _up(cfg.linear_num_value_heads)
+
+
+def quantize_per_row(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """FP8 codes and FP32 per-row scales ``amax / 448`` of a BF16 weight."""
+    amax = w.float().abs().amax(dim=1, keepdim=True)
+    s = torch.clamp(amax / torch.tensor(448.0, device=w.device), min=1e-12)
+    q = torch.clamp(w.float() / s, -448.0, 448.0).to(FP8)
+    return q, s.reshape(-1)
 
 
 def _shapes(cfg, attention: bool) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
@@ -66,15 +72,18 @@ def _shapes(cfg, attention: bool) -> dict[str, tuple[tuple[int, ...], torch.dtyp
             o_s=((H,), torch.float32),
         )
     else:
-        conv_dim, _, _, rows = gdn_columns(cfg)
+        conv_dim, value_dim, a_col = gdn_columns(cfg)
         hv, dv = cfg.linear_num_value_heads, cfg.linear_value_head_dim
         shapes.update(
-            in_proj=((rows, H), bf16),
+            in_qkvz=((conv_dim + value_dim, H), FP8),
+            in_qkvz_s=((conv_dim + value_dim,), torch.float32),
+            in_ba=((2 * a_col, H), bf16),
             conv=((conv_dim, cfg.linear_conv_kernel_dim), bf16),
             A_log=((hv,), torch.float32),
             dt_bias=((hv,), torch.float32),
             gnorm=((dv,), bf16),
-            out_proj=((H, hv * dv), bf16),
+            out_proj=((H, hv * dv), FP8),
+            out_proj_s=((H,), torch.float32),
         )
     return shapes
 
@@ -96,8 +105,8 @@ def load(model, weights) -> None:
     core = model.model
     cfg, w = core.cfg, core.w
     E = cfg.num_experts
-    conv_dim, b_col, a_col, _ = gdn_columns(cfg)
-    zdim = cfg.linear_num_value_heads * cfg.linear_value_head_dim
+    conv_dim, _, a_col = gdn_columns(cfg)
+    hv = cfg.linear_num_value_heads
 
     def get(key: str) -> torch.Tensor:
         return weights[key][:].to("cuda", non_blocking=True)
@@ -108,6 +117,13 @@ def load(model, weights) -> None:
 
     def scale(key: str) -> torch.Tensor:
         return get(key).reshape(-1).float()
+
+    def fp8(key: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """A projection's FP8 weight and per-row scales: the checkpoint's, or its BF16 weight quantized."""
+        x = get(key + ".weight")
+        if x.dtype == FP8:
+            return x, scale(key + ".weight_scale")
+        return quantize_per_row(x)
 
     put(core.embed_tokens.weight.data, get("model.language_model.embed_tokens.weight"))
     put(model.lm_head.weight.data, get("lm_head.weight"))
@@ -130,17 +146,24 @@ def load(model, weights) -> None:
             put(lw("o_s"), scale(a + "o_proj.weight_scale"))
         else:
             g = p + "linear_attn."
-            in_proj = lw("in_proj")
-            in_proj.zero_()
-            put(in_proj[:conv_dim], get(g + "in_proj_qkv.weight"))
-            put(in_proj[conv_dim : conv_dim + zdim], get(g + "in_proj_z.weight"))
-            put(in_proj[b_col : b_col + cfg.linear_num_value_heads], get(g + "in_proj_b.weight"))
-            put(in_proj[a_col : a_col + cfg.linear_num_value_heads], get(g + "in_proj_a.weight"))
+            for rows, name in (
+                (slice(0, conv_dim), "in_proj_qkv"),
+                (slice(conv_dim, None), "in_proj_z"),
+            ):
+                q8, s8 = fp8(g + name)
+                put(lw("in_qkvz")[rows], q8)
+                put(lw("in_qkvz_s")[rows], s8)
+            in_ba = lw("in_ba")
+            in_ba.zero_()
+            put(in_ba[:hv], get(g + "in_proj_b.weight"))
+            put(in_ba[a_col : a_col + hv], get(g + "in_proj_a.weight"))
             put(lw("conv"), get(g + "conv1d.weight").reshape(conv_dim, -1))
             put(lw("A_log"), get(g + "A_log").float())
             put(lw("dt_bias"), get(g + "dt_bias").float())
             put(lw("gnorm"), get(g + "norm.weight"))
-            put(lw("out_proj"), get(g + "out_proj.weight"))
+            q8, s8 = fp8(g + "out_proj")
+            put(lw("out_proj"), q8)
+            put(lw("out_proj_s"), s8)
         m = p + "mlp."
         put(lw("router"), get(m + "gate.weight"))
         inter = cfg.moe_intermediate_size
