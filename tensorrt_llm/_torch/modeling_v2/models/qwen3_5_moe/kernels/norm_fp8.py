@@ -250,3 +250,51 @@ def gate_add_rms_norm(
         x, shared, gate_logits, residual, weight, eps, weight_is_delta, y, None, None, residual_copy
     )
     return y
+
+
+@triton.jit
+def _gated_rms_norm_fp8_per_token_kernel(
+    X,
+    Z,
+    W,
+    Q,
+    S,
+    stride_x,
+    stride_z,
+    stride_q,
+    eps,
+    HEADS: tl.constexpr,
+    D: tl.constexpr,
+    MIN_SCALE: tl.constexpr,
+):
+    tok = tl.program_id(0).to(tl.int64)
+    offs = tl.arange(0, HEADS)[:, None] * D + tl.arange(0, D)[None, :]
+    x = tl.load(X + tok * stride_x + offs).to(tl.float32)
+    z = tl.load(Z + tok * stride_z + offs).to(tl.float32)
+    rstd = 1.0 / tl.sqrt(tl.sum(x * x, axis=1) / D + eps)
+    w = tl.load(W + tl.arange(0, D)).to(tl.float32)
+    y = x * rstd[:, None] * w[None, :] * (z * tl.sigmoid(z))
+    y = y.to(X.dtype.element_ty).to(tl.float32)
+    q, scale = _quantize_fp8_per_token(y, MIN_SCALE)
+    tl.store(Q + tok * stride_q + offs, q.to(Q.dtype.element_ty))
+    tl.store(S + tok, scale)
+
+
+def gated_rms_norm_fp8_per_token(
+    x: torch.Tensor, z: torch.Tensor, weight: torch.Tensor, eps: float
+) -> Tuple[torch.Tensor, torch.Tensor]:
+    """Per-head RMSNorm of ``x`` ``[T, heads, D]`` gated by ``z * sigmoid(z)`` (``z`` ``[T, heads, D]``, any token
+    stride), then dynamic per-token FP8 quantization over ``heads * D``: returns (fp8 ``[T, heads * D]``, fp32 scale
+    ``[T, 1]``), bit for bit ``rms_norm_gated_token_major`` followed by ``vectorized_per_token_fp8_quant``."""
+    T, heads, d = x.shape
+    assert z.shape == x.shape and x.stride()[1:] == (d, 1) and z.stride()[1:] == (d, 1)
+    q = torch.empty((T, heads * d), dtype=torch.float8_e4m3fn, device=x.device)
+    scale = torch.empty((T, 1), dtype=torch.float32, device=x.device)
+    if T == 0:
+        return q, scale
+    with torch.cuda.device(x.device.index):
+        _gated_rms_norm_fp8_per_token_kernel[(T,)](
+            x, z, weight, q, scale, x.stride(0), z.stride(0), q.stride(0), eps,
+            HEADS=heads, D=d, MIN_SCALE=FP8_MIN_SCALE, num_warps=8,
+        )  # fmt: skip
+    return q, scale

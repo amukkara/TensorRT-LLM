@@ -7,10 +7,11 @@ every layer followed by a top-8-of-256 MoE with a gated shared expert:
 
 * The residual adds and RMSNorms are fused with what is around them: the post-mixer norm emits the MoE input in BF16
   (router, routed experts) and per-token FP8 (shared expert); the shared expert's sigmoid gate, the routed + shared
-  sum, the residual add and the next layer's input norm (FP8 output before an attention layer) are one kernel, which
+  sum, the residual add and the next layer's input norm (BF16 and per-token FP8 outputs) are one kernel, which
   also writes a DFlash tap straight into the drafter's capture buffer.
-* GDN: one BF16 input projection, the fused prefill conv + FlashInfer chunked scan for context rows, the conv update
-  + cached replay (CuTe on partitioned batches) for verify rows, gated RMSNorm, BF16 out_proj.
+* GDN: FP8 rowwise ``[qkv | z]`` projection and BF16 ``[b | a]``, the fused prefill conv + FlashInfer chunked scan for
+  context rows, the conv update + cached replay (CuTe on partitioned batches) for verify rows, gated RMSNorm with
+  per-token FP8 output, FP8 rowwise out_proj.
 * Attention: FP8 rowwise qkv_proj, one kernel for the per-head q/k Gemma RMSNorm, partial NeoX RoPE and the output
   gate split, then the split-KV GQA verify kernels for verify-only steps and the TRT-LLM attention op otherwise, and
   one kernel for sigmoid(gate) * out with per-token FP8 for the FP8 rowwise o_proj.
@@ -54,7 +55,6 @@ from tensorrt_llm._torch.modules.mamba.gdn_inforward_split import (
     split_core_ok,
     split_state_rows,
 )
-from tensorrt_llm._torch.modules.mamba.layernorm_gated import rms_norm_gated_token_major
 from tensorrt_llm._torch.modules.mamba.recurrent_state_cache import reset_recurrent_state_rows
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph
 from tensorrt_llm._torch.utils import get_model_extra_attrs
@@ -71,6 +71,7 @@ from ..kernels.norm_fp8 import (
     add_rms_norm_fp8_per_token,
     gate_add_rms_norm,
     gate_add_rms_norm_fp8_per_token,
+    gated_rms_norm_fp8_per_token,
 )
 from ..kernels.swiglu_fp8 import silu_and_mul_fp8_per_token
 from . import weights as _weights
@@ -86,6 +87,12 @@ _GDN_PLAIN_SCAN_MAX_TOKENS = 4096
 # Bound on each of the two FP32 state buffers of the FlashInfer prefill scan.
 _GDN_STATE_WORKSPACE_BYTES = 32 * 2**20
 _CUTE_REPLAY_CONFIG = dict(warps=2, pf=0, minb=4, early_acc=False, smem_tiles=False)
+
+
+def _fp8_gemm(a8, a_s, w8, w_s):
+    """BF16 ``(a8 * a_s) @ (w8 * w_s).T`` for per-token ``a_s`` ``[M, 1]`` and per-row ``w_s`` ``[N]`` on cuBLASLt
+    (torch._scaled_mm), at or above the TRT-LLM rowwise GEMM's best tactic at the GDN shapes on SM90."""
+    return torch._scaled_mm(a8, w8.t(), scale_a=a_s, scale_b=w_s.view(1, -1), out_dtype=_BF16)
 
 
 def _replay_minb(ctas: int, device) -> int:
@@ -220,7 +227,7 @@ class Qwen36Sm90Core(DecoderModel):
         self.kv_fp8 = model_config.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size, dtype=_BF16)
         self.w = _weights.declare(cfg, self.is_attention)
-        self.conv_dim, self.b_col, self.a_col, _ = _weights.gdn_columns(cfg)
+        self.conv_dim, _, self.a_col = _weights.gdn_columns(cfg)
         assert (cfg.linear_num_key_heads, cfg.linear_num_value_heads) in gdn_replay_cute.GEOMETRIES
         self._attn_break = eager_on_graph(self._attention_core)
         self._gdn_break = eager_on_graph(self._gdn_core)
@@ -281,7 +288,11 @@ class Qwen36Sm90Core(DecoderModel):
         y, q, s = add_rms_norm_fp8_per_token(h, None, self.layers_w[0]["in_norm"], eps, True)
         for i, attention in enumerate(self.is_attention):
             L = self.layers_w[i]
-            o = self._attention(L, i, q, s, positions, T) if attention else self._gdn(L, i, y, T)
+            o = (
+                self._attention(L, i, q, s, positions, T)
+                if attention
+                else self._gdn(L, i, y, q, s, T)
+            )
             y, q, s = add_rms_norm_fp8_per_token(o, residual, L["post_norm"], eps, True)
             routed, shared, gate_logits = self._moe(L, y, q, s, T)
             last = i + 1 == num_layers
@@ -289,7 +300,7 @@ class Qwen36Sm90Core(DecoderModel):
             tap = spec_metadata is not None and spec_metadata.is_layer_capture(i)
             dst = spec_metadata.capture_destination(i, T) if tap else None
             args = (routed, shared, gate_logits, residual, next_w, eps, True, dst)
-            if not last and self.is_attention[i + 1]:
+            if not last:
                 y, q, s = gate_add_rms_norm_fp8_per_token(*args)
             else:
                 y, q, s = gate_add_rms_norm(*args), None, None
@@ -447,18 +458,18 @@ class Qwen36Sm90Core(DecoderModel):
 
     # Gated DeltaNet --------------------------------------------------------------------------------------------
 
-    def _gdn(self, L, i, y, T):
+    def _gdn(self, L, i, y, q8, s8, T):
         cfg = self.cfg
         hv, dv = cfg.linear_num_value_heads, cfg.linear_value_head_dim
-        proj = F.linear(y, L["in_proj"])
-        mixed = proj[:, : self.conv_dim]
-        z = proj[:, self.conv_dim : self.conv_dim + hv * dv].view(T, hv, dv)
-        b = proj[:, self.b_col : self.b_col + hv]
-        a = proj[:, self.a_col : self.a_col + hv]
+        qkvz = _fp8_gemm(q8, s8, L["in_qkvz"], L["in_qkvz_s"])
+        ba = F.linear(y, L["in_ba"])
+        mixed = qkvz[:, : self.conv_dim]
+        z = qkvz[:, self.conv_dim :].view(T, hv, dv)
+        b, a = ba[:, :hv], ba[:, self.a_col : self.a_col + hv]
         out = torch.empty((T, hv, dv), dtype=_BF16, device=y.device)
         self._gdn_break(mixed, a, b, out, i)
-        o = rms_norm_gated_token_major(out.view(-1, dv), z, L["gnorm"], cfg.rms_norm_eps)
-        return F.linear(o.view(T, hv * dv), L["out_proj"])
+        o8, o_s = gated_rms_norm_fp8_per_token(out, z, L["gnorm"], cfg.rms_norm_eps)
+        return _fp8_gemm(o8, o_s, L["out_proj"], L["out_proj_s"])
 
     def _gdn_core(self, mixed, a, b, out, i):
         """Conv, gating and the delta rule of the live step's rows: context rows first, then verify rows."""
