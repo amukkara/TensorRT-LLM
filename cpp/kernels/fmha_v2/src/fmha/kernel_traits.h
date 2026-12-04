@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2011-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2011-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -324,6 +324,19 @@ struct Kernel_traits_
     // The shared memory tile for O.
     using Smem_tile_o = fmha::Smem_tile_o<Traits_e, Cta_tile_o>;
 
+    // The epilogue of granular-tiled 8-bit MMA kernels with a 256-wide O writes it in two column halves through a
+    // half-width staging tile: the FP32 full-width tile would set the CTA's shared memory (64 KB) and so its
+    // occupancy, while Q, K and V tiles need 40 KB (D = 256).
+    static constexpr int O_SPLIT
+        = (USE_GRANULAR_TILING && std::is_same<Traits_e, fmha::Ada_qmma_e4m3_fp32_traits>::value && VALID_DV == 256
+              && WARPS_N == 1)
+        ? 2
+        : 1;
+    using Cta_tile_o_epi = typename Traits_o::template Cta_tile_extd<CTA_O_TILE_M, CTA_O_TILE_N / O_SPLIT, CTA_O_TILE_K,
+        VALID_DV / O_SPLIT, S, WARPS_M, 1, WARPS_N>;
+    using Gmem_tile_o_epi = Gmem_tile_o_<Traits_e, Cta_tile_o_epi, CTAS_PER_HEAD>;
+    using Smem_tile_o_epi = fmha::Smem_tile_o<Traits_e, Cta_tile_o_epi>;
+
     // Make sure the number of threads match.
     static_assert((int) Gmem_tile_o::THREADS_PER_ROW == (int) Smem_tile_o::THREADS_PER_ROW, "");
 
@@ -343,19 +356,19 @@ struct Kernel_traits_
     static constexpr int BYTES_PER_SMEM_QKV = BYTES_PER_SMEM_QK + BYTES_PER_SMEM_V;
 
     // The amount of shared memory needed to load/store O.
-    static constexpr int BYTES_PER_SMEM_O = Smem_tile_o::BYTES_PER_TILE;
+    static constexpr int BYTES_PER_SMEM_O = Smem_tile_o_epi::BYTES_PER_TILE;
 
     // The amount of shared memory needed to load Q and store O.
     static constexpr int BYTES_PER_SMEM_QO
-        = NO_LOOP ? Smem_tile_o::BYTES_PER_TILE : Smem_tile_q::BYTES_PER_TILE + BYTES_PER_SMEM_O;
+        = NO_LOOP ? BYTES_PER_SMEM_O : Smem_tile_q::BYTES_PER_TILE + BYTES_PER_SMEM_O;
 
     // The amount of shared memory needed for Q, K, V and O.
     static constexpr int BYTES_PER_SMEM = fmha::Max<BYTES_PER_SMEM_QKV, BYTES_PER_SMEM_QO>::VALUE;
 
     // Make sure we have enough shared memory.
-    static_assert((NO_LOOP ? Smem_tile_o::BYTES_PER_TILE : Smem_tile_q::BYTES_PER_TILE + Smem_tile_o::BYTES_PER_TILE)
-            <= BYTES_PER_SMEM,
-        "");
+    static_assert(BYTES_PER_SMEM_QO <= BYTES_PER_SMEM, "");
+    // Kernels other than the granular-tiled one stage the full-width O.
+    static_assert(O_SPLIT == 1 || NO_LOOP, "");
 };
 
 ////////////////////////////////////////////////////////////////////////////////////////////////////

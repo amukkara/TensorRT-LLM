@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2011-2025 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ * SPDX-FileCopyrightText: Copyright (c) 2011-2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  *
  * Licensed under the Apache License, Version 2.0 (the "License");
@@ -591,29 +591,77 @@ inline __device__ void device_flash_attention_nl_tiled(Params const& params)
     // Wait for last round of LDS K/V to finish
     __syncthreads();
 
+    if constexpr (Kernel_traits::O_SPLIT > 1)
+    {
+        // Write O in column slices through the slice-wide staging tile.
+        using Gmem_tile_o_epi = typename Kernel_traits::Gmem_tile_o_epi;
+        using Smem_tile_o_epi = typename Kernel_traits::Smem_tile_o_epi;
+        using Cta_tile_o_epi = typename Kernel_traits::Cta_tile_o_epi;
+        constexpr int MMAS_N_EPI = Mma_tile_o::VALID_MMAS_N / Kernel_traits::O_SPLIT;
+        static_assert(Mma_tile_o::VALID_MMAS_N % Kernel_traits::O_SPLIT == 0, "");
+        static_assert(Traits_o::template Mma_tile<Cta_tile_o_epi>::MMAS_N == MMAS_N_EPI, "");
+        Smem_tile_o_epi smem_o_epi(&smem_[0], tidx);
+#pragma unroll
+        for (int h = 0; h < Kernel_traits::O_SPLIT; ++h)
+        {
+            Gmem_tile_o_epi gmem_o_epi(params, binfo, tidx, q_loop * Gmem_tile_o_epi::ROWS,
+                (o_part * Cta_tile_o::N + h * Cta_tile_o_epi::N) * Gmem_tile_o_epi::BYTES_PER_ELEMENT);
+            fmha::Fragment_accumulator<Traits_o> acc_h[Mma_tile_o::MMAS_M][MMAS_N_EPI];
+#pragma unroll
+            for (int mi = 0; mi < Mma_tile_o::MMAS_M; ++mi)
+            {
+#pragma unroll
+                for (int ni = 0; ni < MMAS_N_EPI; ++ni)
+                {
+                    acc_h[mi][ni] = acc_o[mi][h * MMAS_N_EPI + ni];
+                }
+            }
+            if (h > 0)
+            {
+                // The previous slice was read from shared memory.
+                __syncthreads();
+            }
+#pragma unroll
+            for (int ii = 0; ii < Gmem_tile_o_epi::LOOPS; ++ii)
+            {
+                smem_o_epi.store(acc_h, ii);
+                __syncthreads();
+                uint4 out[Gmem_tile_o_epi::STGS_PER_LOOP];
+                smem_o_epi.load(out);
+                if (ii < Gmem_tile_o_epi::LOOPS - 1)
+                {
+                    __syncthreads();
+                }
+                gmem_o_epi.store(out, ii);
+            }
+        }
+    }
+    else
+    {
 // Loop over MMAS_M.
 #pragma unroll
-    for (int ii = 0; ii < Gmem_tile_o::LOOPS; ++ii)
-    {
-
-        // Swizzle the elements and do the final reduction.
-        smem_o.store(acc_o, ii);
-
-        // Make sure the data is in shared memory.
-        __syncthreads();
-
-        // Load from shared memory.
-        uint4 out[Gmem_tile_o::STGS_PER_LOOP];
-        smem_o.load(out);
-
-        // Make sure the data was read from shared memory.
-        if (ii < Gmem_tile_o::LOOPS - 1)
+        for (int ii = 0; ii < Gmem_tile_o::LOOPS; ++ii)
         {
-            __syncthreads();
-        }
 
-        // Output the values.
-        gmem_o.store(out, ii);
+            // Swizzle the elements and do the final reduction.
+            smem_o.store(acc_o, ii);
+
+            // Make sure the data is in shared memory.
+            __syncthreads();
+
+            // Load from shared memory.
+            uint4 out[Gmem_tile_o::STGS_PER_LOOP];
+            smem_o.load(out);
+
+            // Make sure the data was read from shared memory.
+            if (ii < Gmem_tile_o::LOOPS - 1)
+            {
+                __syncthreads();
+            }
+
+            // Output the values.
+            gmem_o.store(out, ii);
+        }
     }
     if (params.softmax_stats_ptr != nullptr)
     {
