@@ -87,6 +87,9 @@ _USE_CUTE_REPLAY = False
 _CUTE_REPLAY_CONFIG = dict(warps=2, pf=0, minb=4, early_acc=False, smem_tiles=False)
 # Verify steps run on XQA (kernels/gqa_verify_xqa) where it takes them, else on the Triton split.
 _USE_XQA_VERIFY = True
+# From this many tokens FC2 adds the weighted top-k sum atomically; smaller (decode) batches keep the
+# deterministic unreduced rows, where the fused sum saves nothing.
+_FUSED_SUM_MIN_TOKENS = 512
 
 
 def _replay_minb(ctas: int, device) -> int:
@@ -301,8 +304,9 @@ class Qwen36Sm120Core(DecoderModel):
     # MoE -------------------------------------------------------------------------------------------------------
 
     def _moe(self, L, y, q, s, T):
-        """(unreduced routed output, shared-expert output, shared-expert gate logits); the shared expert on the aux
-        stream. The next norm takes the routed top-k sum."""
+        """(routed output, shared-expert output, shared-expert gate logits); the shared expert on the aux stream.
+        From ``_FUSED_SUM_MIN_TOKENS`` tokens the routed output is the top-k sum, added atomically by FC2 (its
+        rounding varies run to run); below, it is the unreduced rows and the next norm takes the sum."""
         self.ev_fork.record()
         with torch.cuda.stream(self.aux):
             self.ev_fork.wait()
@@ -324,7 +328,8 @@ class Qwen36Sm120Core(DecoderModel):
             L["w2"],
             L["w2_s"],
             output_dtype=_BF16,
-            unreduced=True,
+            unreduced=T < _FUSED_SUM_MIN_TOKENS,
+            fused_sum=T >= _FUSED_SUM_MIN_TOKENS,
         )
         self.ev_join.wait()
         return routed, shared, gate_logits

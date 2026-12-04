@@ -628,6 +628,8 @@ def _fused_moe_fp8_per_channel_kernel(
     SWIGLU: tl.constexpr = False,
     HAS_LIMIT: tl.constexpr = False,
     CLAMP_AFTER_SILU: tl.constexpr = False,
+    route_w_ptr=None,
+    SUM_TOP_K: tl.constexpr = 0,
 ):
     """C[r, n] = (sum_k A_fp8[r // top_k, k] * B_fp8[e(r), n, k]) * a_scale[r // top_k] * b_scale[e(r), n].
 
@@ -637,6 +639,9 @@ def _fused_moe_fp8_per_channel_kernel(
     ``SWIGLU``: B holds (up | gate) rows, 2 * N of them, and C[r, n] is the SwiGLU of the up and gate
     outputs of column n, each first rounded to C's dtype, as ``_swiglu_per_token_quant_fp8_kernel``
     computes it from a stored FC1 output.
+
+    ``SUM_TOP_K`` > 0: C holds one row per token and slot ``r``'s output, times ``route_w[r]``, is
+    added atomically into row ``r // SUM_TOP_K`` (C must start zeroed; the summation order varies).
     """
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
@@ -715,9 +720,17 @@ def _fused_moe_fp8_per_channel_kernel(
         accumulator = act * up
 
     offs_cn = pid_n * BLOCK_SIZE_N + tl.arange(0, BLOCK_SIZE_N)
-    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
     c_mask = token_mask[:, None] & (offs_cn[None, :] < N)
-    tl.store(c_ptrs, accumulator.to(c_ptr.dtype.element_ty), mask=c_mask)
+    if SUM_TOP_K > 0:
+        route_w = tl.load(route_w_ptr + offs_token, mask=token_mask, other=0.0)
+        accumulator *= route_w[:, None]
+        c_ptrs = (
+            c_ptr + stride_cm * (offs_token // SUM_TOP_K)[:, None] + stride_cn * offs_cn[None, :]
+        )
+        tl.atomic_add(c_ptrs, accumulator.to(c_ptr.dtype.element_ty), mask=c_mask, sem="relaxed")
+    else:
+        c_ptrs = c_ptr + stride_cm * offs_token[:, None] + stride_cn * offs_cn[None, :]
+        tl.store(c_ptrs, accumulator.to(c_ptr.dtype.element_ty), mask=c_mask)
 
 
 @triton.jit
@@ -744,9 +757,11 @@ def _fused_moe_fp8_per_channel_tma_kernel(
     NUM_STAGES: tl.constexpr,
     top_k: tl.constexpr,
     PDL: tl.constexpr = False,
+    route_w_ptr=None,
+    SUM_TOP_K: tl.constexpr = 0,
 ):
-    """``_fused_moe_fp8_per_channel_kernel`` (swap_ab) with the weight tile loaded through the TMA
-    descriptor ``b_desc`` of the (E * N, K) weight rows. Requires N % BLOCK_SIZE_N == 0 and
+    """``_fused_moe_fp8_per_channel_kernel`` (swap_ab, ``SUM_TOP_K`` included) with the weight tile loaded
+    through the TMA descriptor ``b_desc`` of the (E * N, K) weight rows. Requires N % BLOCK_SIZE_N == 0 and
     K % BLOCK_SIZE_K == 0, so a tile never spans two experts."""
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
@@ -785,8 +800,16 @@ def _fused_moe_fp8_per_channel_tma_kernel(
     a_scale = tl.load(a_scale_ptr + a_row, mask=token_mask, other=0.0)
     b_scale = tl.load(b_scale_ptr + off_expert.to(tl.int64) * stride_bse + offs_bn)
     accumulator *= a_scale[:, None] * b_scale[None, :]
-    c_ptrs = c_ptr + stride_cm * offs_token[:, None] + offs_bn[None, :]
-    tl.store(c_ptrs, accumulator.to(c_ptr.dtype.element_ty), mask=token_mask[:, None])
+    if SUM_TOP_K > 0:
+        route_w = tl.load(route_w_ptr + offs_token, mask=token_mask, other=0.0)
+        accumulator *= route_w[:, None]
+        c_ptrs = c_ptr + stride_cm * (offs_token // SUM_TOP_K)[:, None] + offs_bn[None, :]
+        tl.atomic_add(
+            c_ptrs, accumulator.to(c_ptr.dtype.element_ty), mask=token_mask[:, None], sem="relaxed"
+        )
+    else:
+        c_ptrs = c_ptr + stride_cm * offs_token[:, None] + offs_bn[None, :]
+        tl.store(c_ptrs, accumulator.to(c_ptr.dtype.element_ty), mask=token_mask[:, None])
 
 
 def per_token_quant_fp8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -826,8 +849,13 @@ def _invoke_gemm(
     swiglu: bool = False,
     swiglu_limit: float | None = None,
     swiglu_clamp_after_silu: bool = False,
+    route_w: torch.Tensor | None = None,
+    sum_top_k: int = 0,
 ) -> None:
     """b: (E, N, K) FP8, b_scale: (E, N) FP32, c: (num_valid_tokens, N).
+
+    ``sum_top_k`` > 0: c is a zeroed (num_valid_tokens / sum_top_k, N) tensor that receives the
+    ``route_w``-weighted sum of each token's ``sum_top_k`` slot outputs.
 
     ``swiglu``: b holds (up | gate) rows and c, (num_valid_tokens, N / 2), receives their SwiGLU
     (``_fused_moe_fp8_per_channel_kernel``'s ``SWIGLU``).
@@ -871,6 +899,8 @@ def _invoke_gemm(
             NUM_STAGES=tile.num_stages,
             top_k=top_k,
             num_warps=tile.num_warps,
+            route_w_ptr=route_w,
+            SUM_TOP_K=sum_top_k,
             **pdl,
         )
         return
@@ -909,6 +939,8 @@ def _invoke_gemm(
         SWIGLU=swiglu,
         HAS_LIMIT=swiglu_limit is not None,
         CLAMP_AFTER_SILU=swiglu_clamp_after_silu,
+        route_w_ptr=route_w,
+        SUM_TOP_K=sum_top_k,
         **pdl,
     )
 
@@ -991,8 +1023,12 @@ def run_triton_fp8_per_channel_moe(
     swiglu_clamp_after_silu: bool = False,
     output_dtype: torch.dtype | None = None,
     unreduced: bool = False,
+    fused_sum: bool = False,
 ) -> torch.Tensor:
     """SwiGLU MoE forward, FP8 weights with per-channel scales, FP8 per-token activations.
+
+    ``fused_sum``: FC2 adds each pair's weighted output into the (T, H) result atomically (no
+    unreduced rows; the summation order, so the rounding, varies run to run).
 
     ``unreduced``: return ``(rows, None, weights)`` -- the FC2 output of pair ``(t, k)`` in row ``t * K + k`` and the
     routing weights -- for the caller to reduce, instead of the weighted top-k sum.
@@ -1081,6 +1117,27 @@ def run_triton_fp8_per_channel_moe(
             **pdl,
         )
 
+    if fused_sum and not unreduced:
+        output = torch.zeros(
+            (num_tokens, hidden), dtype=output_dtype or torch.bfloat16, device=device
+        )
+        _invoke_gemm(
+            act_q,
+            act_scales,
+            w2,
+            w2_scales,
+            output,
+            sorted_token_ids,
+            expert_ids,
+            num_tokens_post_padded,
+            num_pairs,
+            1,
+            tiles.fc2,
+            pdl,
+            route_w=token_final_scales.reshape(-1).contiguous().float(),
+            sum_top_k=top_k,
+        )
+        return output
     ic2 = torch.empty((num_pairs, hidden), dtype=torch.bfloat16, device=device)
     _invoke_gemm(
         act_q,
