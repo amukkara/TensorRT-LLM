@@ -75,7 +75,7 @@ from ..kernels.norm_fp8 import (
 )
 from ..kernels.swiglu_fp8 import silu_and_mul_fp8_per_token
 from . import weights as _weights
-from .kernels import gqa_verify, gqa_verify_xqa
+from .kernels import gqa_verify, gqa_verify_sm120
 from .kernels.moe_triton import run_triton_fp8_per_channel_moe
 
 _BF16 = torch.bfloat16
@@ -86,8 +86,7 @@ _GDN_STATE_WORKSPACE_BYTES = 32 * 2**20
 # The CuTe cached replay is not yet validated on SM120; the Triton replay runs instead.
 _USE_CUTE_REPLAY = False
 _CUTE_REPLAY_CONFIG = dict(warps=2, pf=0, minb=4, early_acc=False, smem_tiles=False)
-# Verify steps run on XQA (kernels/gqa_verify_xqa) where it takes them, else on the Triton split.
-_USE_XQA_VERIFY = True
+# Verify steps run on kernels/gqa_verify_sm120 where it takes them, else on the Triton split (kernels/gqa_verify).
 # From this many tokens FC2 adds the weighted top-k sum atomically; smaller (decode) batches keep the
 # deterministic unreduced rows, where the fused sum saves nothing.
 _FUSED_SUM_MIN_TOKENS = 512
@@ -242,7 +241,7 @@ class Qwen36Sm120Core(DecoderModel):
         self._step = (None, None)
         self._pools: dict = {}
         self._gqa_workspace = None
-        self._xqa_workspace = None
+        self._sm120_workspace = None
         self._gdn_workspace = None
 
     def post_load_weights(self) -> None:
@@ -387,27 +386,38 @@ class Qwen36Sm120Core(DecoderModel):
             and md.use_spec_decoding
             and q_len * rows == n - ct
         )
-        xqa = False
+        sm120 = False
         if verify:
             pool, pool_index, offset_div = self._pool(md.kv_cache_manager, i)
-            xqa = _USE_XQA_VERIFY and gqa_verify_xqa.supported(pool, q_len, nq, nkv, offset_div)
+            sm120 = gqa_verify_sm120.supported(pool, q_len, nq, nkv, offset_div, rows)
             # the Triton split takes power-of-two query rows only
-            verify = xqa or gqa_verify.shape_supported(q_len, nq, nkv, d)
-        if xqa:
-            gqa_verify_xqa.verify_attention(
+            verify = sm120 or gqa_verify.shape_supported(q_len, nq, nkv, d)
+        if sm120:
+            block_offsets = md.kv_cache_block_offsets[pool_index, c : c + rows, 0, :]
+            kv_lens = md.kv_lens_cuda_runtime[c : c + rows]
+            pdl = gqa_verify._use_pdl(qkv.device.index or 0)
+            gqa_verify.append_kv(
                 qkv[ct:n],
-                out[ct:n],
                 pool,
-                md.kv_cache_block_offsets[pool_index, c : c + rows],
-                md.kv_lens_cuda_runtime[c : c + rows],
+                block_offsets,
+                offset_div,
+                kv_lens,
                 q_len,
                 nq,
                 nkv,
+                self.kv_scale,
+                pdl,
+            )
+            gqa_verify_sm120.verify_attention(
+                qkv[ct:n],
+                out[ct:n],
+                pool,
+                block_offsets,
+                kv_lens,
+                self.kv_scale,
                 1.0 / math.sqrt(d),
-                self._xqa_ws(q_len, nq * d, n - ct, qkv.dtype, qkv.device),
-                self.kv_scale,
-                self.kv_scale,
-                pdl=gqa_verify._use_pdl(qkv.device.index or 0),
+                self._sm120_ws(rows, qkv.device),
+                pdl,
             )
         elif verify:
             splits = gqa_verify.num_splits(rows, nkv, qkv.device)
@@ -468,16 +478,13 @@ class Qwen36Sm120Core(DecoderModel):
             )
         return ws
 
-    def _xqa_ws(self, q_len: int, q_cols: int, tokens: int, dtype, device):
-        ws = self._xqa_workspace
-        if ws is None or not ws.fits(q_len, q_cols, tokens, dtype):
+    def _sm120_ws(self, rows: int, device):
+        ws = self._sm120_workspace
+        if ws is None or ws[0].shape[0] < gqa_verify_sm120.num_slots(rows, device):
             assert not torch.cuda.is_current_stream_capturing(), (
-                "XQA verify workspace grown during capture"
+                "GQA verify workspace grown during capture"
             )
-            capacity = max(tokens, q_len * gqa_verify_xqa.MAX_ROWS)
-            ws = self._xqa_workspace = gqa_verify_xqa.Workspace(
-                q_len, q_cols, capacity, dtype, device
-            )
+            ws = self._sm120_workspace = gqa_verify_sm120.allocate_workspace(max(rows, 64), device)
         return ws
 
     # Gated DeltaNet --------------------------------------------------------------------------------------------

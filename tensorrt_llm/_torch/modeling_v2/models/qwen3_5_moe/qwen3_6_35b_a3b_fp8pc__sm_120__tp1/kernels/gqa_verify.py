@@ -95,7 +95,6 @@ def _append_kv_kernel(
     offsets_row_stride,
     kv_lens_ptr,
     kv_scale_orig_quant_ptr,
-    q_out_ptr,
     K_COL: tl.constexpr,
     V_COL: tl.constexpr,
     OFFSET_DIV: tl.constexpr,
@@ -106,21 +105,10 @@ def _append_kv_kernel(
     TOKENS_PER_BLOCK: tl.constexpr,
     KV_FP8: tl.constexpr = False,
     PDL: tl.constexpr = False,
-    BLOCK_Q_HEADS: tl.constexpr = 0,
 ):
     if PDL:
         tl.extra.cuda.gdc_launch_dependents()
         gdc_wait_with_memory_clobber()
-    # With BLOCK_Q_HEADS > 0, program t also copies token t's K_COL / HEAD_DIM query heads to row t of
-    # the contiguous [tokens, K_COL] q_out.
-    if BLOCK_Q_HEADS > 0:
-        q_heads = tl.arange(0, BLOCK_Q_HEADS)
-        q_dims = tl.arange(0, HEAD_DIM)
-        q_mask = q_heads[:, None] * HEAD_DIM < K_COL
-        q_offs = q_heads[:, None] * HEAD_DIM + q_dims[None, :]
-        t_q = tl.program_id(0).to(tl.int64)
-        q = tl.load(qkv_ptr + t_q * qkv_tok_stride + q_offs, mask=q_mask)
-        tl.store(q_out_ptr + t_q * K_COL + q_offs, q, mask=q_mask)
     # Program t writes token t = row * Q_LEN + j at position kv_len - Q_LEN + j of its row.
     t = tl.program_id(0)
     row = t // Q_LEN
@@ -377,21 +365,16 @@ def append_kv(
     num_kv_heads: int,
     kv_scale_orig_quant: torch.Tensor,
     pdl: bool,
-    q_out: Optional[torch.Tensor] = None,
 ) -> None:
     """Write the step's K / V rows of ``qkv`` into their pages (arguments as in
-    ``gqa_verify_attention``; ``kv_scale_orig_quant`` is read only for an FP8 pool). With ``q_out``,
-    a contiguous [rows * q_len, num_heads * head_dim] tensor, also copy the step's Q into it."""
+    ``gqa_verify_attention``; ``kv_scale_orig_quant`` is read only for an FP8 pool)."""
     head_dim = pool.shape[-1]
     rows = qkv.shape[0] // q_len
     pool_strides = (pool.stride(0), pool.stride(1), pool.stride(2), pool.stride(3))
     extra = {"PDL": True, "launch_pdl": True} if pdl else {}
-    if q_out is not None:
-        assert q_out.is_contiguous() and q_out.shape == (qkv.shape[0], num_heads * head_dim)
-        extra["BLOCK_Q_HEADS"] = triton.next_power_of_2(num_heads)
     _append_kv_kernel[(rows * q_len,)](
         qkv, qkv.stride(0), pool, *pool_strides, block_offsets, block_offsets.stride(0), kv_lens,
-        kv_scale_orig_quant, qkv if q_out is None else q_out, K_COL=num_heads * head_dim,
+        kv_scale_orig_quant, K_COL=num_heads * head_dim,
         V_COL=(num_heads + num_kv_heads) * head_dim, OFFSET_DIV=offset_div, Q_LEN=q_len,
         NUM_KV_HEADS=num_kv_heads, HEAD_DIM=head_dim,
         BLOCK_KV_HEADS=triton.next_power_of_2(num_kv_heads), TOKENS_PER_BLOCK=pool.shape[3],
