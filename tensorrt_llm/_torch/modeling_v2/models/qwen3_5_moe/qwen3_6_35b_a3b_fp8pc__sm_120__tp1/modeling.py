@@ -83,9 +83,7 @@ _BF16 = torch.bfloat16
 _GDN_PLAIN_SCAN_MAX_TOKENS = 4096
 # Bound on each of the two FP32 state buffers of the FlashInfer prefill scan.
 _GDN_STATE_WORKSPACE_BYTES = 32 * 2**20
-# The CuTe cached replay is not yet validated on SM120; the Triton replay runs instead.
-_USE_CUTE_REPLAY = False
-_CUTE_REPLAY_CONFIG = dict(warps=2, pf=0, minb=4, early_acc=False, smem_tiles=False)
+_CUTE_REPLAY_CONFIG = dict(early_acc=False, smem_tiles=False)
 # Verify steps run on kernels/gqa_verify_sm120 where it takes them, else on the Triton split (kernels/gqa_verify).
 # From this many tokens FC2 adds the weighted top-k sum atomically; smaller (decode) batches keep the
 # deterministic unreduced rows, where the fused sum saves nothing.
@@ -102,11 +100,14 @@ def _fp8_gemm(a8, a_s, w8, w_s):
     return torch.ops.trtllm.fp8_rowwise_gemm(a8, w8, a_s, w_s, _BF16)
 
 
-def _replay_minb(ctas: int, device) -> int:
-    """CTAs an SM the CuTe replay is compiled for: 6 when its grid fits one wave at 6 but not at 4, else 4 (a second
-    wave at either runs faster at 4)."""
+def _replay_launch(ctas: int, device) -> dict:
+    """The CuTe replay's warps / prefetch / CTAs an SM for a grid of `ctas`: 2 warps at 4 CTAs an SM when the grid
+    fits one wave at 4 but not at 3, else 4 warps with one tile prefetched at 3 (faster on one wave, and on a
+    second wave at either)."""
     sms = torch.cuda.get_device_properties(device).multi_processor_count
-    return 6 if 4 * sms < ctas <= 6 * sms else 4
+    if 3 * sms < ctas <= 4 * sms:
+        return dict(warps=2, pf=0, minb=4)
+    return dict(warps=4, pf=1, minb=3)
 
 
 _THOP_CONSTANTS = dict(
@@ -608,17 +609,12 @@ class Qwen36Sm120Core(DecoderModel):
             packed_qkv=packed, use_all_layer_commit=all_layer_commit, output=out.view(nd, tq, hv, dv),
             replay_indices=getattr(mm, "replay_state_indices", mm.state_indices)[npf : npf + nd],
         )  # fmt: skip
-        if (
-            _USE_CUTE_REPLAY
-            and all_layer_commit
-            and replay.replay_history_size == 16
-            and cache.temporal.dtype == _BF16
-        ):
+        if all_layer_commit and replay.replay_history_size == 16 and cache.temporal.dtype == _BF16:
             gdn_replay_cute.cached_replay_update(
                 **common,
                 old_beta=None,
                 config=dict(
-                    _CUTE_REPLAY_CONFIG, tpc=8 * (hv // hk), minb=_replay_minb(nd * hk, x.device)
+                    _CUTE_REPLAY_CONFIG, tpc=8 * (hv // hk), **_replay_launch(nd * hk, x.device)
                 ),
             )
         else:
