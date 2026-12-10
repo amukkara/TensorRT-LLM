@@ -20,6 +20,10 @@ every layer followed by a top-8-of-256 MoE with a gated shared expert:
   kernels/moe_nvfp4 instead, with that checkpoint's expert weights (see weights.py); its token buckets are compiled
   at load.
 
+``TRTLLM_QWEN36_FP8_DRAFT_LM_HEAD=1`` gives the DFlash drafter an FP8 copy of the LM head (per-row weight scales,
+per-token activation scales, cuBLASLt rowwise GEMM); the target keeps the BF16 head, so verification still samples
+from the target's own distribution and only the acceptance can change.
+
 The attention and GDN cores are breaks of a breakable prefill CUDA graph: they read the step's metadata from the
 model's extra attrs, so a replay runs them on the live batch.
 """
@@ -27,6 +31,7 @@ model's extra attrs, so a replay runs them on the live batch.
 from __future__ import annotations
 
 import math
+import os
 
 import torch
 import torch.nn.functional as F
@@ -61,6 +66,7 @@ from tensorrt_llm._torch.modules.mamba.recurrent_state_cache import reset_recurr
 from tensorrt_llm._torch.pyexecutor.breakable_cuda_graph import eager_on_graph
 from tensorrt_llm._torch.utils import get_model_extra_attrs
 from tensorrt_llm.functional import RopeEmbeddingUtils
+from tensorrt_llm.logger import logger
 from tensorrt_llm.quantization.mode import QuantAlgo
 
 from ..kernels import gdn_replay_cute
@@ -101,6 +107,25 @@ def _fp8_gemm(a8, a_s, w8, w_s):
     if a8.shape[0] >= _SCALED_MM_MIN_TOKENS:
         return torch._scaled_mm(a8, w8.t(), scale_a=a_s, scale_b=w_s.view(1, -1), out_dtype=_BF16)
     return torch.ops.trtllm.fp8_rowwise_gemm(a8, w8, a_s, w_s, _BF16)
+
+
+class _Fp8DraftLmHead(nn.Module):
+    """The drafter's FP8 copy of a BF16 LM head: ``x @ W.T`` with per-row FP8 ``W`` and per-token FP8 ``x``."""
+
+    def __init__(self, lm_head: nn.Module):
+        super().__init__()
+        w8, ws = [], []
+        for rows in lm_head.weight.data.split(16384):  # bounds the FP32 temporaries
+            q, s = _weights.quantize_per_row(rows)
+            w8.append(q)
+            ws.append(s)
+        self.register_buffer("w8", torch.cat(w8), persistent=False)
+        self.register_buffer("ws", torch.cat(ws).view(1, -1), persistent=False)
+        self.__dict__["source"] = lm_head  # a reference, not a submodule
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        q, s = torch.ops.trtllm.tunable_fp8_per_token_quant(x)
+        return torch._scaled_mm(q, self.w8.t(), scale_a=s, scale_b=self.ws, out_dtype=_BF16)
 
 
 def _replay_launch(ctas: int, device) -> dict:
@@ -716,6 +741,22 @@ class ModelingV2Qwen36A3bFp8pcSm120Tp1(
 
     def load_weights(self, weights, *args, **kwargs):
         _weights.load(self, weights)
+
+    def cache_derived_state(self):
+        """With ``TRTLLM_QWEN36_FP8_DRAFT_LM_HEAD=1``, point the drafter (which took over the target's head when
+        it loaded) at an FP8 copy of it, rebuilt when the target's head changes."""
+        draft = self.draft_model
+        if os.environ.get("TRTLLM_QWEN36_FP8_DRAFT_LM_HEAD") == "1" and draft is not None:
+            head = draft.lm_head
+            if not (isinstance(head, _Fp8DraftLmHead) and head.source is self.lm_head):
+                head = _Fp8DraftLmHead(self.lm_head)
+                logger.info(
+                    f"DFlash drafter LM head: FP8 copy {tuple(head.w8.shape)} of the target's BF16 head"
+                )
+            draft.lm_head = head
+            if getattr(draft, "draft_model_full", None) is not None:
+                draft.draft_model_full.lm_head = head
+        super().cache_derived_state()
 
     def post_load_weights(self):
         super().post_load_weights()
