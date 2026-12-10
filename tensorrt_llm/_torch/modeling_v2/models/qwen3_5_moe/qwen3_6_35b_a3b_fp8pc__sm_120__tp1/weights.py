@@ -12,7 +12,7 @@ Every weight is declared (`declare`) in the layout its kernel reads, and filled 
 * MoE: the expert stacks ``w3_w1 [E, 2I, H]`` (up rows, then gate rows) and ``w2 [E, H, I]`` with FP32 per-row
   scales; the shared expert's ``[gate | up]`` and down projections, FP8 with FP32 per-row scales. With
   ``TRTLLM_QWEN36_NVFP4_MOE`` set to an NVFP4 (compressed-tensors) checkpoint of the model, the routed experts are
-  that checkpoint's instead, in kernels/moe_nvfp4's layout: packed E2M1 ``w13 [E, 2I, H/2]`` (gate rows, then up
+  that checkpoint's instead, in kernels/moe_nvfp4's layout: packed E2M1 ``w13 [E, 2I, H/2]`` (up rows, then gate
   rows) and ``w2 [E, H, I/2]``, 128x4-swizzled E4M3 block scales, FP32 per-expert dequantization global scales, and
   the per-layer global scale of the GEMM2 input (the smallest of the layer's calibrated ones).
 
@@ -240,10 +240,10 @@ def nvfp4_expert_layer(get, m: str, num_experts: int) -> dict[str, torch.Tensor]
 
     gate_gs, up_gs = (stack(p, "weight_global_scale").reshape(-1) for p in ("gate_proj", "up_proj"))
     assert torch.equal(gate_gs, up_gs), f"{m}: gate and up weight global scales differ"
-    gate_up = ("gate_proj", "up_proj")
+    up_gate = ("up_proj", "gate_proj")
     return {
-        "w13": torch.cat([stack(p, "weight_packed") for p in gate_up], dim=1),
-        "w13_sf": swizzled(torch.cat([stack(p, "weight_scale") for p in gate_up], dim=1)),
+        "w13": torch.cat([stack(p, "weight_packed") for p in up_gate], dim=1),
+        "w13_sf": swizzled(torch.cat([stack(p, "weight_scale") for p in up_gate], dim=1)),
         "w13_gs": 1.0 / gate_gs.float(),
         "w2": stack("down_proj", "weight_packed"),
         "w2_sf": swizzled(stack("down_proj", "weight_scale")),

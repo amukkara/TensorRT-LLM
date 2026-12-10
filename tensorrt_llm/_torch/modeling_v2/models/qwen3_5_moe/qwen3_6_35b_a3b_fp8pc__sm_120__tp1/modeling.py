@@ -17,8 +17,8 @@ every layer followed by a top-8-of-256 MoE with a gated shared expert:
   one kernel for sigmoid(gate) * out with per-token FP8 for the FP8 rowwise o_proj.
 * MoE: BF16 router GEMM, renormalized top-8, the Triton FP8 per-channel experts; the shared expert runs on an
   auxiliary stream. ``TRTLLM_QWEN36_NVFP4_MOE=<NVFP4 checkpoint>`` runs the routed experts in NVFP4 W4A4 on
-  kernels/moe_nvfp4 instead, with that checkpoint's expert weights (see weights.py); its token buckets are compiled
-  at load.
+  FlashInfer's SM12x MoE (kernels/moe_nvfp4) instead, with that checkpoint's expert weights (see weights.py); its
+  token buckets are compiled at load.
 
 ``TRTLLM_QWEN36_FP8_DRAFT_LM_HEAD=1`` gives the DFlash drafter an FP8 copy of the LM head (per-row weight scales,
 per-token activation scales, cuBLASLt rowwise GEMM); the target keeps the BF16 head, so verification still samples
@@ -297,8 +297,8 @@ class Qwen36Sm120Core(DecoderModel):
         self.ev_fork, self.ev_join = torch.cuda.Event(), torch.cuda.Event()
         self.routed_nvfp4 = None
         if self.nvfp4_moe:
-            self.routed_nvfp4 = NvFp4Moe(cfg, self.max_num_tokens, device)
-            self.routed_nvfp4.precompile(self.layers_w[0])
+            self.routed_nvfp4 = NvFp4Moe(cfg, self.max_num_tokens, device, self.layers_w)
+            self.routed_nvfp4.precompile()
 
     def _live(self):
         """The step's attention and speculative metadata: the extra attrs' (a breakable graph replay re-runs the
@@ -336,7 +336,7 @@ class Qwen36Sm120Core(DecoderModel):
                 else self._gdn(L, i, y, q, s, T)
             )
             y, q, s = add_rms_norm_fp8_per_token(o, residual, L["post_norm"], eps, True)
-            routed, shared, gate_logits = self._moe(L, y, q, s, T)
+            routed, shared, gate_logits = self._moe(L, i, y, q, s, T)
             last = i + 1 == num_layers
             next_w = self.w["final_norm"] if last else self.layers_w[i + 1]["in_norm"]
             tap = spec_metadata is not None and spec_metadata.is_layer_capture(i)
@@ -352,7 +352,7 @@ class Qwen36Sm120Core(DecoderModel):
 
     # MoE -------------------------------------------------------------------------------------------------------
 
-    def _moe(self, L, y, q, s, T):
+    def _moe(self, L, i, y, q, s, T):
         """(routed output, shared-expert output, shared-expert gate logits); the shared expert on the aux stream.
         From ``_FUSED_SUM_MIN_TOKENS`` tokens the routed output is the top-k sum, added atomically by FC2 (its
         rounding varies run to run); below, it is the unreduced rows and the next norm takes the sum."""
@@ -369,7 +369,7 @@ class Qwen36Sm120Core(DecoderModel):
             logits, self.cfg.num_experts_per_tok, torch.float32
         )
         if self.routed_nvfp4 is not None:
-            routed = self.routed_nvfp4(y, ids, weights, L)
+            routed = self.routed_nvfp4(i, y, ids, weights, s)
         else:
             routed = run_triton_fp8_per_channel_moe(
                 y,
