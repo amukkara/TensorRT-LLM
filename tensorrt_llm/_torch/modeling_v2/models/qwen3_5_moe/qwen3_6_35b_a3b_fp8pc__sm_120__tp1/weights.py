@@ -10,18 +10,36 @@ Every weight is declared (`declare`) in the layout its kernel reads, and filled 
   quantized per output channel at load.
 * Attention: one FP8 ``[q_proj (per-head q / gate interleave) | k | v]`` weight with FP32 per-row scales.
 * MoE: the expert stacks ``w3_w1 [E, 2I, H]`` (up rows, then gate rows) and ``w2 [E, H, I]`` with FP32 per-row
-  scales; the shared expert's ``[gate | up]`` and down projections, FP8 with FP32 per-row scales.
+  scales; the shared expert's ``[gate | up]`` and down projections, FP8 with FP32 per-row scales. With
+  ``TRTLLM_QWEN36_NVFP4_MOE`` set to an NVFP4 (compressed-tensors) checkpoint of the model, the routed experts are
+  that checkpoint's instead, in kernels/moe_nvfp4's layout: packed E2M1 ``w13 [E, 2I, H/2]`` (gate rows, then up
+  rows) and ``w2 [E, H, I/2]``, 128x4-swizzled E4M3 block scales, FP32 per-expert dequantization global scales, and
+  the per-layer global scale of the GEMM2 input (the smallest of the layer's calibrated ones).
 
 Checkpoint scales are BF16 ``[rows, 1]``; the kernels take FP32 ``[rows]``.
 """
 
 from __future__ import annotations
 
+import json
+import os
+
 import torch
+from safetensors import safe_open
 from torch import nn
 
 FP8 = torch.float8_e4m3fn
 _ALIGN = 16  # BF16 rows per 32 bytes
+NVFP4_MOE_ENV = "TRTLLM_QWEN36_NVFP4_MOE"
+
+
+def nvfp4_moe_checkpoint() -> str | None:
+    """The NVFP4 checkpoint the routed experts come from, if ``TRTLLM_QWEN36_NVFP4_MOE`` names one."""
+    return os.environ.get(NVFP4_MOE_ENV) or None
+
+
+def _pad(x: int, m: int) -> int:
+    return -(-x // m) * m
 
 
 def _up(x: int) -> int:
@@ -43,17 +61,31 @@ def quantize_per_row(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q, s.reshape(-1)
 
 
-def _shapes(cfg, attention: bool) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
+def _shapes(cfg, attention: bool, nvfp4: bool) -> dict[str, tuple[tuple[int, ...], torch.dtype]]:
     H, bf16 = cfg.hidden_size, cfg.torch_dtype
     E, inter, Is = cfg.num_experts, cfg.moe_intermediate_size, cfg.shared_expert_intermediate_size
+    if nvfp4:
+        experts = {
+            "w13": ((E, 2 * inter, H // 2), torch.uint8),
+            "w13_sf": ((E, _pad(2 * inter, 128), _pad(H // 16, 4)), FP8),
+            "w13_gs": ((E,), torch.float32),
+            "w2": ((E, H, inter // 2), torch.uint8),
+            "w2_sf": ((E, _pad(H, 128), _pad(inter // 16, 4)), FP8),
+            "w2_gs": ((E,), torch.float32),
+            "a2_gs": ((1,), torch.float32),
+        }
+    else:
+        experts = {
+            "w13": ((E, 2 * inter, H), FP8),
+            "w13_s": ((E, 2 * inter), torch.float32),
+            "w2": ((E, H, inter), FP8),
+            "w2_s": ((E, H), torch.float32),
+        }
     shapes = {
         "in_norm": ((H,), bf16),
         "post_norm": ((H,), bf16),
         "router": ((E, H), bf16),
-        "w13": ((E, 2 * inter, H), FP8),
-        "w13_s": ((E, 2 * inter), torch.float32),
-        "w2": ((E, H, inter), FP8),
-        "w2_s": ((E, H), torch.float32),
+        **experts,
         "sh_gu": ((2 * Is, H), FP8),
         "sh_gu_s": ((2 * Is,), torch.float32),
         "sh_down": ((H, Is), FP8),
@@ -88,11 +120,11 @@ def _shapes(cfg, attention: bool) -> dict[str, tuple[tuple[int, ...], torch.dtyp
     return shapes
 
 
-def declare(cfg, is_attention: list[bool]) -> nn.ParameterDict:
+def declare(cfg, is_attention: list[bool], nvfp4: bool = False) -> nn.ParameterDict:
     """Every per-layer weight, ``l{i}_{name}``, plus the final norm (meta-init intercepts the allocations)."""
     w = nn.ParameterDict()
     for i, attention in enumerate(is_attention):
-        for name, (shape, dtype) in _shapes(cfg, attention).items():
+        for name, (shape, dtype) in _shapes(cfg, attention, nvfp4).items():
             w[f"l{i}_{name}"] = nn.Parameter(torch.empty(shape, dtype=dtype), requires_grad=False)
     w["final_norm"] = nn.Parameter(
         torch.empty(cfg.hidden_size, dtype=cfg.torch_dtype), requires_grad=False
@@ -125,6 +157,7 @@ def load(model, weights) -> None:
             return x, scale(key + ".weight_scale")
         return quantize_per_row(x)
 
+    nvfp4 = _Nvfp4Experts(nvfp4_moe_checkpoint(), cfg) if core.nvfp4_moe else None
     put(core.embed_tokens.weight.data, get("model.language_model.embed_tokens.weight"))
     put(model.lm_head.weight.data, get("lm_head.weight"))
     put(w["final_norm"].data, get("model.language_model.norm.weight"))
@@ -167,14 +200,18 @@ def load(model, weights) -> None:
         m = p + "mlp."
         put(lw("router"), get(m + "gate.weight"))
         inter = cfg.moe_intermediate_size
-        for e in range(E):
-            x = f"{m}experts.{e}."
-            put(lw("w13")[e, :inter], get(x + "up_proj.weight"))
-            put(lw("w13")[e, inter:], get(x + "gate_proj.weight"))
-            put(lw("w13_s")[e, :inter], scale(x + "up_proj.weight_scale"))
-            put(lw("w13_s")[e, inter:], scale(x + "gate_proj.weight_scale"))
-            put(lw("w2")[e], get(x + "down_proj.weight"))
-            put(lw("w2_s")[e], scale(x + "down_proj.weight_scale"))
+        if nvfp4 is not None:
+            for name, value in nvfp4.layer(m).items():
+                put(lw(name), value)
+        else:
+            for e in range(E):
+                x = f"{m}experts.{e}."
+                put(lw("w13")[e, :inter], get(x + "up_proj.weight"))
+                put(lw("w13")[e, inter:], get(x + "gate_proj.weight"))
+                put(lw("w13_s")[e, :inter], scale(x + "up_proj.weight_scale"))
+                put(lw("w13_s")[e, inter:], scale(x + "gate_proj.weight_scale"))
+                put(lw("w2")[e], get(x + "down_proj.weight"))
+                put(lw("w2_s")[e], scale(x + "down_proj.weight_scale"))
         s = m + "shared_expert."
         put(lw("sh_gu"), torch.cat([get(s + "gate_proj.weight"), get(s + "up_proj.weight")]))
         put(
@@ -185,3 +222,50 @@ def load(model, weights) -> None:
         put(lw("sh_down_s"), scale(s + "down_proj.weight_scale"))
         put(lw("sh_gate"), get(m + "shared_expert_gate.weight"))
     torch.cuda.synchronize()
+
+
+def nvfp4_expert_layer(get, m: str, num_experts: int) -> dict[str, torch.Tensor]:
+    """The ``l{i}_*`` NVFP4 expert tensors of the layer whose MLP keys start with ``m``, from a compressed-tensors
+    NVFP4 checkpoint's (``get(key)``): ``weight_packed`` is E2M1 pairs, low nibble first, ``weight_scale`` the
+    row-major E4M3 block scales, and ``weight_global_scale`` / ``input_global_scale`` the quantization multipliers
+    (the reciprocals of dequantization scales); gate and up share one weight global scale."""
+
+    def stack(proj: str, field: str) -> torch.Tensor:
+        return torch.stack([get(f"{m}experts.{e}.{proj}.{field}") for e in range(num_experts)])
+
+    def swizzled(sf: torch.Tensor) -> torch.Tensor:
+        E, rows, cols = sf.shape
+        out = torch.ops.trtllm.block_scale_interleave(sf.contiguous().view(torch.uint8))
+        return out.view(FP8).view(E, _pad(rows, 128), _pad(cols, 4))
+
+    gate_gs, up_gs = (stack(p, "weight_global_scale").reshape(-1) for p in ("gate_proj", "up_proj"))
+    assert torch.equal(gate_gs, up_gs), f"{m}: gate and up weight global scales differ"
+    gate_up = ("gate_proj", "up_proj")
+    return {
+        "w13": torch.cat([stack(p, "weight_packed") for p in gate_up], dim=1),
+        "w13_sf": swizzled(torch.cat([stack(p, "weight_scale") for p in gate_up], dim=1)),
+        "w13_gs": 1.0 / gate_gs.float(),
+        "w2": stack("down_proj", "weight_packed"),
+        "w2_sf": swizzled(stack("down_proj", "weight_scale")),
+        "w2_gs": 1.0 / stack("down_proj", "weight_global_scale").reshape(-1).float(),
+        "a2_gs": stack("down_proj", "input_global_scale").float().min().reshape(1),
+    }
+
+
+class _Nvfp4Experts:
+    """Reads a sharded safetensors checkpoint's routed experts for `nvfp4_expert_layer`."""
+
+    def __init__(self, path: str, cfg):
+        with open(os.path.join(path, "model.safetensors.index.json")) as f:
+            self.files = json.load(f)["weight_map"]
+        self.path, self.E = path, cfg.num_experts
+        self.open: dict[str, object] = {}
+
+    def get(self, key: str) -> torch.Tensor:
+        name = self.files[key]
+        if name not in self.open:
+            self.open[name] = safe_open(os.path.join(self.path, name), "pt", device="cuda")
+        return self.open[name].get_tensor(key)
+
+    def layer(self, m: str) -> dict[str, torch.Tensor]:
+        return nvfp4_expert_layer(self.get, m, self.E)

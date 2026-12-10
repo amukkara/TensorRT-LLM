@@ -16,7 +16,9 @@ every layer followed by a top-8-of-256 MoE with a gated shared expert:
   gate split, then the split-KV GQA verify kernels for verify-only steps and the TRT-LLM attention op otherwise, and
   one kernel for sigmoid(gate) * out with per-token FP8 for the FP8 rowwise o_proj.
 * MoE: BF16 router GEMM, renormalized top-8, the Triton FP8 per-channel experts; the shared expert runs on an
-  auxiliary stream.
+  auxiliary stream. ``TRTLLM_QWEN36_NVFP4_MOE=<NVFP4 checkpoint>`` runs the routed experts in NVFP4 W4A4 on
+  kernels/moe_nvfp4 instead, with that checkpoint's expert weights (see weights.py); its token buckets are compiled
+  at load.
 
 The attention and GDN cores are breaks of a breakable prefill CUDA graph: they read the step's metadata from the
 model's extra attrs, so a replay runs them on the live batch.
@@ -76,6 +78,7 @@ from ..kernels.norm_fp8 import (
 from ..kernels.swiglu_fp8 import silu_and_mul_fp8_per_token
 from . import weights as _weights
 from .kernels import gqa_verify, gqa_verify_sm120
+from .kernels.moe_nvfp4 import NvFp4Moe
 from .kernels.moe_triton import run_triton_fp8_per_channel_moe
 
 _BF16 = torch.bfloat16
@@ -234,7 +237,9 @@ class Qwen36Sm120Core(DecoderModel):
         self.is_attention = [t == "full_attention" for t in cfg.layer_types]
         self.kv_fp8 = model_config.quant_config.kv_cache_quant_algo == QuantAlgo.FP8
         self.embed_tokens = nn.Embedding(cfg.vocab_size, cfg.hidden_size, dtype=_BF16)
-        self.w = _weights.declare(cfg, self.is_attention)
+        self.nvfp4_moe = _weights.nvfp4_moe_checkpoint() is not None
+        self.max_num_tokens = model_config.max_num_tokens
+        self.w = _weights.declare(cfg, self.is_attention, self.nvfp4_moe)
         self.conv_dim, _, self.a_col = _weights.gdn_columns(cfg)
         assert (cfg.linear_num_key_heads, cfg.linear_num_value_heads) in gdn_replay_cute.GEOMETRIES
         self._attn_break = eager_on_graph(self._attention_core)
@@ -265,6 +270,10 @@ class Qwen36Sm120Core(DecoderModel):
         self.kv_scale = torch.ones(1, dtype=torch.float32, device=device) if self.kv_fp8 else None
         self.aux = torch.cuda.Stream(device)
         self.ev_fork, self.ev_join = torch.cuda.Event(), torch.cuda.Event()
+        self.routed_nvfp4 = None
+        if self.nvfp4_moe:
+            self.routed_nvfp4 = NvFp4Moe(cfg, self.max_num_tokens, device)
+            self.routed_nvfp4.precompile(self.layers_w[0])
 
     def _live(self):
         """The step's attention and speculative metadata: the extra attrs' (a breakable graph replay re-runs the
@@ -334,18 +343,21 @@ class Qwen36Sm120Core(DecoderModel):
         ids, weights = torch.ops.trtllm.renorm_moe_routing_op(
             logits, self.cfg.num_experts_per_tok, torch.float32
         )
-        routed = run_triton_fp8_per_channel_moe(
-            y,
-            ids,
-            weights,
-            L["w13"],
-            L["w13_s"],
-            L["w2"],
-            L["w2_s"],
-            output_dtype=_BF16,
-            unreduced=T < _FUSED_SUM_MIN_TOKENS,
-            fused_sum=T >= _FUSED_SUM_MIN_TOKENS,
-        )
+        if self.routed_nvfp4 is not None:
+            routed = self.routed_nvfp4(y, ids, weights, L)
+        else:
+            routed = run_triton_fp8_per_channel_moe(
+                y,
+                ids,
+                weights,
+                L["w13"],
+                L["w13_s"],
+                L["w2"],
+                L["w2_s"],
+                output_dtype=_BF16,
+                unreduced=T < _FUSED_SUM_MIN_TOKENS,
+                fused_sum=T >= _FUSED_SUM_MIN_TOKENS,
+            )
         self.ev_join.wait()
         return routed, shared, gate_logits
 
